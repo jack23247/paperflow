@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.coverage
+htmlcov/
+
+# Generated static site output
+reader/static/book/
+
+# Environment & local state
+.env
+/data/
+
+# Deployment state (bind-mounted into the containers; back up these
+# directories). Only the .gitkeep files are tracked, so a fresh clone
+# has the layout.
+storage/data/*
+storage/static/*
+!storage/data/.gitkeep
+!storage/static/.gitkeep
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Test PDFs
+test-pdfs/
+
+# Rust build artifacts
+/target
+
+# Vendored Pdfium binary (platform-specific, ~7.5 MB; see
+# crates/api/vendor/pdfium/README.md for provenance and download steps).
+crates/api/vendor/pdfium/lib/

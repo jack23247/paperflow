@@ -1,0 +1,21 @@
+# VCS & tooling caches
+.git
+
+# Rust build artifacts
+target
+
+# Local dev artifacts & environment
+data
+storage
+.env
+
+# Vendored Pdfium binaries: platform-specific dev artifacts; the images
+# install the Linux build themselves (see docker/backend/Dockerfile).
+crates/api/vendor
+
+# Generated site output (built into the volume at runtime)
+reader/static/book
+reader/static/.book.old
+
+# Test corpus (not needed in any container image)
+test-pdfs

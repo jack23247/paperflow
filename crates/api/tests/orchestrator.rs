@@ -1,0 +1,1660 @@
+//! Tests for the Pipeline: papers, web articles and builds.
+//!
+//! Port of `backend/tests/test_orchestrator.py`. All tests are hermetic:
+//! builds run the in-process site generator against the staged tree (see
+//! `common`), and web-article fetching is injected via the `web_fetcher`
+//! hook. The cleaner/repairer fakes go through the same trait seams the
+//! production components use.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use common::{
+    build_pdf, make_workdir, ok_conversion, test_settings, FakeConverterTransport, SAMPLE_LINES,
+};
+use paperflow_api::converter::ConverterClient;
+use paperflow_api::orchestrator::{
+    Cleaner, DocumentError, Pipeline, PipelineError, Repairer, WebFetcher,
+};
+use paperflow_api::site_coord::BookCoordinator;
+use paperflow_core::db::Database;
+use paperflow_core::models::{FetchedArticle, PaperMetadata, WebRecord};
+use tempfile::TempDir;
+
+// --- Fakes ------------------------------------------------------------------------
+
+/// The success fetcher the Python tests inject via `lambda u: (_article(u), "")`.
+struct ArticleFetcher {
+    title: &'static str,
+}
+
+impl WebFetcher for ArticleFetcher {
+    fn fetch(&self, url: &str) -> (Option<FetchedArticle>, String) {
+        (
+            Some(FetchedArticle {
+                url: url.to_string(),
+                title: self.title.to_string(),
+                body_markdown: "## Heading\n\nSome extracted body text.".to_string(),
+                fetched_at: "2026-01-01T00:00:00Z".to_string(),
+            }),
+            String::new(),
+        )
+    }
+}
+
+/// The failing fetcher: `(None, "boom")`.
+struct FailingFetcher;
+
+impl WebFetcher for FailingFetcher {
+    fn fetch(&self, _url: &str) -> (Option<FetchedArticle>, String) {
+        (None, "boom".to_string())
+    }
+}
+
+/// Duck-typed `MarkdownCleaner` that rewrites (or drops) a sentinel line.
+struct FakeCleaner {
+    mode: &'static str,
+    received: Mutex<Vec<String>>,
+}
+
+impl FakeCleaner {
+    fn new(mode: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            received: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn received(&self) -> Vec<String> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+impl Cleaner for FakeCleaner {
+    fn clean(&self, body_markdown: &str) -> Option<String> {
+        self.received
+            .lock()
+            .unwrap()
+            .push(body_markdown.to_string());
+        if self.mode == "none" {
+            return None;
+        }
+        assert!(
+            body_markdown.contains("Zeta raw sentinel line."),
+            "cleaner must see the raw extracted body"
+        );
+        Some(body_markdown.replace("Zeta raw sentinel line.", "Zeta cleaned sentinel line."))
+    }
+}
+
+/// The field replacements a [`FakeRepairer`] applies (the Python
+/// `dataclasses.replace(meta, **replacements)` calls).
+enum Replacement {
+    /// A failed repair: keep the heuristic values.
+    None,
+    /// The four weak fields filled in (title stays).
+    Full {
+        authors: Vec<String>,
+        year: String,
+        venue: String,
+        doi: String,
+    },
+    /// Only the DOI recovered (the duplicate-rejection scenario).
+    Doi(String),
+}
+
+/// Duck-typed `MetadataRepairer` that applies fixed field replacements.
+struct FakeRepairer {
+    replacement: Replacement,
+    received: Mutex<Vec<PaperMetadata>>,
+}
+
+impl FakeRepairer {
+    fn new(replacement: Replacement) -> Arc<Self> {
+        Arc::new(Self {
+            replacement,
+            received: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn received(&self) -> Vec<PaperMetadata> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+impl Repairer for FakeRepairer {
+    fn repair(
+        &self,
+        _first_page: &str,
+        _raw_meta: &BTreeMap<String, String>,
+        meta: &PaperMetadata,
+    ) -> Option<PaperMetadata> {
+        self.received.lock().unwrap().push(meta.clone());
+        match &self.replacement {
+            Replacement::None => None,
+            Replacement::Full {
+                authors,
+                year,
+                venue,
+                doi,
+            } => Some(PaperMetadata {
+                title: meta.title.clone(),
+                authors: authors.clone(),
+                year: year.clone(),
+                venue: venue.clone(),
+                doi: doi.clone(),
+            }),
+            Replacement::Doi(doi) => Some(PaperMetadata {
+                doi: doi.clone(),
+                ..meta.clone()
+            }),
+        }
+    }
+}
+
+// --- Harness ------------------------------------------------------------------------
+
+/// The conftest trio (settings + db + coordinator) plus a wired pipeline.
+struct Harness {
+    _temp: TempDir,
+    settings: paperflow_core::config::Settings,
+    db: Arc<Database>,
+    pipeline: Pipeline,
+}
+
+fn harness(
+    fetcher: Arc<dyn WebFetcher>,
+    cleaner: Option<Arc<dyn Cleaner>>,
+    repairer: Option<Arc<dyn Repairer>>,
+) -> Harness {
+    // The converter is not involved in paper/web tests: a transport with an
+    // empty script panics on any call, so an unexpected conversion fails the
+    // test loudly.
+    harness_with_converter(fetcher, cleaner, repairer, converter_client(vec![]))
+}
+
+/// Harness with an injected converter transport (document tests). The
+/// transport handle is returned so tests can assert the recorded calls.
+fn doc_harness(
+    responses: Vec<Result<(u16, String), String>>,
+) -> (Harness, Arc<FakeConverterTransport>) {
+    let transport = FakeConverterTransport::new(responses);
+    // Two-step binding: pin the concrete Arc first, then coerce at the
+    // binding — the trait-object type must not leak into Arc::clone's
+    // generic inference.
+    let concrete: Arc<FakeConverterTransport> = Arc::clone(&transport);
+    let dyn_transport: Arc<dyn paperflow_api::converter::ConverterTransport> = concrete;
+    let client = Arc::new(ConverterClient::with_transport(
+        "http://converter.test",
+        dyn_transport,
+    ));
+    let h = harness_with_converter(Arc::new(NoopFetcher), None, None, client);
+    (h, transport)
+}
+
+fn converter_client(responses: Vec<Result<(u16, String), String>>) -> Arc<ConverterClient> {
+    Arc::new(ConverterClient::with_transport(
+        "http://converter.test",
+        FakeConverterTransport::new(responses),
+    ))
+}
+
+fn harness_with_converter(
+    fetcher: Arc<dyn WebFetcher>,
+    cleaner: Option<Arc<dyn Cleaner>>,
+    repairer: Option<Arc<dyn Repairer>>,
+    converter: Arc<ConverterClient>,
+) -> Harness {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = make_workdir(temp.path());
+    let settings = test_settings(&workdir);
+    let db = Arc::new(Database::open(&settings.data_dir.join("paperflow.db")).unwrap());
+    let coordinator = BookCoordinator::new(&settings).unwrap();
+    let pipeline = Pipeline::with_components(
+        settings.clone(),
+        Arc::clone(&db),
+        coordinator,
+        fetcher,
+        converter,
+        None,
+        cleaner,
+        repairer,
+    );
+    Harness {
+        _temp: temp,
+        settings,
+        db,
+        pipeline,
+    }
+}
+
+fn default_harness() -> Harness {
+    harness(
+        Arc::new(ArticleFetcher {
+            title: "My Article",
+        }),
+        None,
+        None,
+    )
+}
+
+fn paper_harness() -> Harness {
+    harness(Arc::new(NoopFetcher), None, None)
+}
+
+struct NoopFetcher;
+
+impl WebFetcher for NoopFetcher {
+    fn fetch(&self, _url: &str) -> (Option<FetchedArticle>, String) {
+        (None, "no fetcher".to_string())
+    }
+}
+
+fn read(path: &std::path::Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The work dir after a commit must hold no scratch state (Python asserts
+/// `list(settings.work_dir.iterdir()) == []` / no `*/static` staged dirs).
+fn assert_work_clean(harness: &Harness) {
+    let work = harness.settings.work_dir();
+    if !work.exists() {
+        return;
+    }
+    for entry in fs::read_dir(&work).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(
+            !path.join("static").exists(),
+            "stale staged work dir left behind: {}",
+            path.display()
+        );
+    }
+}
+
+// --- TestProcessPaper ----------------------------------------------------------------
+
+#[test]
+fn happy_path_publishes_paper() {
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &SAMPLE_LINES,
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+
+    assert_eq!(outcome.paper.title, "Attention Is All You Need");
+    assert_eq!(outcome.paper.authors, "A. Singh, B. Lee");
+    assert_eq!(outcome.paper.year, "2017");
+    assert_eq!(outcome.paper.doi, "10.1234/abc.def.2017.001");
+    assert!(!outcome.has_summary);
+    assert_eq!(
+        outcome.reader_url,
+        format!("/papers/{}.html", outcome.paper.slug)
+    );
+
+    // Markdown landed in the live tree and the built site was swapped in.
+    let md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{}.md", outcome.paper.slug));
+    assert!(md.is_file());
+    let built_page = h
+        .settings
+        .static_dir
+        .join("book")
+        .join("papers")
+        .join(format!("{}.html", outcome.paper.slug));
+    assert!(built_page.is_file());
+    // The new paper is listed in the live SUMMARY.md *immediately*: its page
+    // must be servable right after upload, not only after the next build
+    // (regression: the DB row must exist before the build so the SUMMARY
+    // refresh can include the paper).
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(summary.contains(&format!(
+        "- [{}](papers/{}.md)",
+        outcome.paper.title, outcome.paper.slug
+    )));
+    // The paper is registered in the database and stays registered after a
+    // successful build.
+    assert!(h.db.get_paper(&outcome.paper.slug).unwrap().is_some());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+    // No scratch work directory is left behind after a commit.
+    assert_work_clean(&h);
+}
+
+#[test]
+fn empty_upload_rejected() {
+    let h = paper_harness();
+    let err = h.pipeline.process_paper(b"").unwrap_err();
+    match err {
+        PipelineError::Paper(e) => assert!(e.0.contains("empty"), "{e}"),
+        other => panic!("expected PaperError, got {other:?}"),
+    }
+    assert!(h.db.last_build().unwrap().is_none());
+}
+
+#[test]
+fn corrupt_pdf_rejected() {
+    let h = paper_harness();
+    let err = h.pipeline.process_paper(b"this is not a pdf").unwrap_err();
+    match err {
+        PipelineError::Paper(e) => assert!(e.0.contains("could not read PDF"), "{e}"),
+        other => panic!("expected PaperError, got {other:?}"),
+    }
+    assert!(h.db.last_build().unwrap().is_none());
+}
+
+#[test]
+fn duplicate_doi_rejected() {
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &SAMPLE_LINES,
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    let first = h.pipeline.process_paper(&pdf).unwrap();
+    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    match err {
+        PipelineError::DuplicatePaper(existing) => {
+            assert_eq!(existing.slug, first.paper.slug)
+        }
+        other => panic!("expected DuplicatePaperError, got {other:?}"),
+    }
+}
+
+#[test]
+fn slug_collision_gets_suffix() {
+    let h = paper_harness();
+    let pdf_a = build_pdf(&["Same Title", "body a"], None, None);
+    let pdf_b = build_pdf(&["Same Title", "body b"], None, None);
+    let first = h.pipeline.process_paper(&pdf_a).unwrap();
+    let second = h.pipeline.process_paper(&pdf_b).unwrap();
+    assert_eq!(second.paper.slug, format!("{}-2", first.paper.slug));
+    assert!(h.db.get_paper(&second.paper.slug).unwrap().is_some());
+}
+
+#[test]
+fn failed_build_does_not_publish_and_never_corrupts_book() {
+    // Delete the live theme CSS: stage() copies the whole live tree into the
+    // work dir, and the generator refuses to build without it. (Unlike
+    // SUMMARY.md, the pipeline never regenerates the theme.)
+    let h = paper_harness();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let pdf = build_pdf(&["Will Fail To Build", "body"], None, None);
+    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // No paper published, no live-tree mutation, no leftover DB row, and the
+    // failed build attempt is recorded.
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+    let papers_dir = h.settings.static_dir.join("src").join("papers");
+    assert!(fs::read_dir(papers_dir).unwrap().next().is_none());
+    assert!(h.db.list_papers().unwrap().is_empty());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn cleaner_replaces_body_markdown() {
+    let cleaner = FakeCleaner::new("rewrite");
+    let h = harness(Arc::new(NoopFetcher), Some(cleaner.clone()), None);
+    let pdf = build_pdf(&["Cleanable Paper", "Zeta raw sentinel line."], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+
+    // The cleaner saw the raw extracted body...
+    let received = cleaner.received();
+    assert!(!received.is_empty());
+    assert!(received[0].contains("Zeta raw sentinel line."));
+    // ...and the staged page carries the cleaned body, not the raw one.
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{}.md", outcome.paper.slug)),
+    );
+    assert!(md.contains("Zeta cleaned sentinel line."));
+    assert!(!md.contains("Zeta raw sentinel line."));
+}
+
+#[test]
+fn cleaner_failure_keeps_raw_body_markdown() {
+    let cleaner = FakeCleaner::new("none");
+    let h = harness(Arc::new(NoopFetcher), Some(cleaner.clone()), None);
+    let pdf = build_pdf(
+        &["Failing Cleaner Paper", "Zeta raw sentinel line."],
+        None,
+        None,
+    );
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+
+    // A failed cleanup publishes the raw Markdown unchanged.
+    assert!(!cleaner.received().is_empty());
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{}.md", outcome.paper.slug)),
+    );
+    assert!(md.contains("Zeta raw sentinel line."));
+    assert!(!md.contains("Zeta cleaned sentinel line."));
+}
+
+#[test]
+fn repairer_fills_weak_metadata() {
+    let repairer = FakeRepairer::new(Replacement::Full {
+        authors: vec!["C. Chen".to_string()],
+        year: "2021".to_string(),
+        venue: "J. of Testing".to_string(),
+        doi: "10.5555/dl.2021.001".to_string(),
+    });
+    let h = harness(Arc::new(NoopFetcher), None, Some(repairer.clone()));
+    let pdf = build_pdf(&["Deep Learning at Scale", "body line"], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+
+    // The repairer was consulted...
+    assert!(!repairer.received().is_empty());
+    // ...and its values flow into the paper row and the database row.
+    assert_eq!(outcome.paper.title, "Deep Learning at Scale");
+    assert_eq!(outcome.paper.authors, "C. Chen");
+    assert_eq!(outcome.paper.year, "2021");
+    assert_eq!(outcome.paper.venue, "J. of Testing");
+    assert_eq!(outcome.paper.doi, "10.5555/dl.2021.001");
+    let row = h.db.get_paper(&outcome.paper.slug).unwrap().unwrap();
+    assert_eq!(row.doi, "10.5555/dl.2021.001");
+}
+
+#[test]
+fn repairer_failure_keeps_heuristic_metadata() {
+    let repairer = FakeRepairer::new(Replacement::None);
+    let h = harness(Arc::new(NoopFetcher), None, Some(repairer.clone()));
+    let pdf = build_pdf(&["Deep Learning at Scale", "body line"], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+
+    // A failed repair publishes the heuristic metadata unchanged.
+    assert!(!repairer.received().is_empty());
+    assert_eq!(outcome.paper.title, "Deep Learning at Scale");
+    assert_eq!(outcome.paper.authors, "");
+    assert_eq!(outcome.paper.doi, "");
+}
+
+#[test]
+fn repaired_doi_triggers_duplicate_rejection() {
+    let h = paper_harness();
+    let first_pdf = build_pdf(
+        &SAMPLE_LINES,
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    let first = h.pipeline.process_paper(&first_pdf).unwrap();
+
+    // The second upload has different heuristic metadata (empty DOI), but its
+    // repaired DOI collides with the first paper's — a recovered DOI must
+    // still trigger the duplicate rejection. The second pipeline runs against
+    // the same database (Python: a fresh `make_pipeline` on the same db).
+    let repairer = FakeRepairer::new(Replacement::Doi(first.paper.doi.clone()));
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    let pipeline = Pipeline::with_components(
+        h.settings.clone(),
+        Arc::clone(&h.db),
+        coordinator,
+        Arc::new(NoopFetcher),
+        converter_client(vec![]),
+        None,
+        None,
+        Some(repairer),
+    );
+    let second_pdf = build_pdf(&["A Different Paper", "body"], None, None);
+    let err = pipeline.process_paper(&second_pdf).unwrap_err();
+    match err {
+        PipelineError::DuplicatePaper(existing) => {
+            assert_eq!(existing.slug, first.paper.slug)
+        }
+        other => panic!("expected DuplicatePaperError, got {other:?}"),
+    }
+}
+
+// --- TestDeletePaper -------------------------------------------------------------------
+
+#[test]
+fn delete_removes_file_and_row() {
+    let h = paper_harness();
+    let pdf = build_pdf(&["Deletable Paper", "body"], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+    let slug = outcome.paper.slug;
+
+    assert!(h.pipeline.delete_paper(&slug).unwrap());
+    assert!(h.db.get_paper(&slug).unwrap().is_none());
+    assert!(!h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{slug}.md"))
+        .exists());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+    assert!(!h.pipeline.delete_paper(&slug).unwrap());
+}
+
+#[test]
+fn delete_build_failure_rolls_back_db_row() {
+    let h = paper_harness();
+    let pdf = build_pdf(&["Sticky Paper", "body"], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+    let slug = outcome.paper.slug;
+
+    // Delete the live theme CSS so the staged build fails.
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h.pipeline.delete_paper(&slug).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The live book still has the paper and the database row was restored.
+    assert!(h.db.get_paper(&slug).unwrap().is_some());
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{slug}.md"))
+        .is_file());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}
+
+// --- TestRenamePaper --------------------------------------------------------------------
+
+#[test]
+fn rename_updates_heading_db_summary_and_book() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_paper(&build_pdf(&["Old Title", "body"], None, None))
+        .unwrap();
+    let slug = outcome.paper.slug;
+
+    assert!(h.pipeline.rename_paper(&slug, "New Title").unwrap());
+
+    // Database row, markdown heading, SUMMARY entry and built page renamed.
+    let row = h.db.get_paper(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "New Title");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# New Title\n"), "{md}");
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(summary.contains(&format!("- [New Title](papers/{slug}.md)")));
+    let built = read(
+        &h.settings
+            .static_dir
+            .join("book")
+            .join("papers")
+            .join(format!("{slug}.html")),
+    );
+    assert!(built.contains("New Title"));
+    // The slug and file name are unchanged (v1 rename scope).
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{slug}.md"))
+        .is_file());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+
+    assert!(!h.pipeline.rename_paper("nope", "x").unwrap());
+    // Renaming to the current title is a no-op that does not rebuild.
+    let builds_before = h.db.recent_builds(100).unwrap().len();
+    assert!(h.pipeline.rename_paper(&slug, "New Title").unwrap());
+    assert_eq!(h.db.recent_builds(100).unwrap().len(), builds_before);
+}
+
+#[test]
+fn rename_build_failure_rolls_back_title() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_paper(&build_pdf(&["Sticky Title", "body"], None, None))
+        .unwrap();
+    let slug = outcome.paper.slug;
+
+    // Delete the live theme CSS so the staged build fails.
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h
+        .pipeline
+        .rename_paper(&slug, "Should Not Stick")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The old title is restored in the database; the live markdown is
+    // untouched because the staged work dir was discarded.
+    let row = h.db.get_paper(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "Sticky Title");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# Sticky Title\n"), "{md}");
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}
+
+// --- TestPublishWebArticle ----------------------------------------------------------------
+
+#[test]
+fn web_happy_path_publishes_article() {
+    let h = default_harness();
+    let url = "https://example.com/an-article";
+    let outcome = h.pipeline.publish_web_article(url).unwrap();
+
+    assert_eq!(outcome.web.url, url);
+    assert_eq!(outcome.web.title, "My Article");
+    assert_eq!(outcome.web.slug, "my-article");
+    assert_eq!(outcome.reader_url, "/web/my-article.html");
+
+    // The markdown landed in the live tree and the built site was swapped in.
+    let md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{}.md", outcome.web.slug));
+    assert!(md.is_file());
+    assert!(read(&md).contains("Some extracted body text."));
+    let built_page = h
+        .settings
+        .static_dir
+        .join("book")
+        .join("web")
+        .join(format!("{}.html", outcome.web.slug));
+    assert!(built_page.is_file());
+    // The article is listed in the live SUMMARY.md immediately after publish.
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(summary.contains(&format!("- [My Article](web/{}.md)", outcome.web.slug)));
+    // The article is registered in the database.
+    assert!(h.db.get_web(&outcome.web.slug).unwrap().is_some());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+    // No scratch work directory is left behind after a commit.
+    assert_work_clean(&h);
+}
+
+#[test]
+fn web_fetch_failure_rejected_and_nothing_recorded() {
+    let h = harness(Arc::new(FailingFetcher), None, None);
+    let err = h
+        .pipeline
+        .publish_web_article("https://example.com/down")
+        .unwrap_err();
+    match err {
+        PipelineError::Web(e) => assert!(e.0.contains("boom"), "{e}"),
+        other => panic!("expected WebError, got {other:?}"),
+    }
+    assert_eq!(h.db.count_webs().unwrap(), 0);
+    assert!(h.db.last_build().unwrap().is_none());
+}
+
+#[test]
+fn web_duplicate_url_rejected() {
+    let h = default_harness();
+    let url = "https://example.com/dup";
+    let first = h.pipeline.publish_web_article(url).unwrap();
+    let err = h.pipeline.publish_web_article(url).unwrap_err();
+    match err {
+        PipelineError::DuplicateWeb(existing) => {
+            assert_eq!(existing.slug, first.web.slug)
+        }
+        other => panic!("expected DuplicateWebError, got {other:?}"),
+    }
+    assert_eq!(h.db.count_webs().unwrap(), 1);
+}
+
+#[test]
+fn web_slug_collision_gets_suffix() {
+    let h = harness(
+        Arc::new(ArticleFetcher {
+            title: "Same Title",
+        }),
+        None,
+        None,
+    );
+    let first = h
+        .pipeline
+        .publish_web_article("https://example.com/one")
+        .unwrap();
+    let second = h
+        .pipeline
+        .publish_web_article("https://example.com/two")
+        .unwrap();
+    assert_eq!(second.web.slug, format!("{}-2", first.web.slug));
+    assert!(h.db.get_web(&second.web.slug).unwrap().is_some());
+}
+
+#[test]
+fn web_failed_build_rolls_back_row_and_discards_work() {
+    // Delete the live theme CSS: stage() copies the live tree into the work
+    // dir, and the generator refuses to build without it.
+    let h = default_harness();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h
+        .pipeline
+        .publish_web_article("https://example.com/fail")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // No article published, no live-tree mutation, no leftover DB row, and
+    // the failed build attempt is recorded.
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+    let web_dir = h.settings.static_dir.join("src").join("web");
+    assert!(fs::read_dir(web_dir).unwrap().next().is_none());
+    assert_eq!(h.db.count_webs().unwrap(), 0);
+    assert_work_clean(&h);
+}
+
+// --- TestDeleteWebArticle ------------------------------------------------------------------
+
+#[test]
+fn web_delete_removes_file_and_row() {
+    let h = default_harness();
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/deletable")
+        .unwrap();
+    let slug = outcome.web.slug;
+
+    assert!(h.pipeline.delete_web_article(&slug).unwrap());
+    assert!(h.db.get_web(&slug).unwrap().is_none());
+    assert!(!h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{slug}.md"))
+        .exists());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+    assert!(!h.pipeline.delete_web_article(&slug).unwrap());
+}
+
+#[test]
+fn web_delete_build_failure_rolls_back_db_row() {
+    let h = default_harness();
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/sticky")
+        .unwrap();
+    let slug = outcome.web.slug;
+
+    // Delete the live theme CSS so the staged build fails.
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h.pipeline.delete_web_article(&slug).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The live book still has the article and the database row was restored.
+    assert!(h.db.get_web(&slug).unwrap().is_some());
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{slug}.md"))
+        .is_file());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}
+
+// --- TestRenameWebArticle -------------------------------------------------------------------
+
+#[test]
+fn web_rename_updates_heading_db_summary_and_book() {
+    let h = harness(
+        Arc::new(ArticleFetcher {
+            title: "Old Web Title",
+        }),
+        None,
+        None,
+    );
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/renameable")
+        .unwrap();
+    let slug = outcome.web.slug;
+
+    assert!(h
+        .pipeline
+        .rename_web_article(&slug, "New Web Title")
+        .unwrap());
+
+    let row = h.db.get_web(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "New Web Title");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("web")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# New Web Title\n"), "{md}");
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(summary.contains(&format!("- [New Web Title](web/{slug}.md)")));
+    let built = read(
+        &h.settings
+            .static_dir
+            .join("book")
+            .join("web")
+            .join(format!("{slug}.html")),
+    );
+    assert!(built.contains("New Web Title"));
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+
+    assert!(!h.pipeline.rename_web_article("nope", "x").unwrap());
+    // Same-title rename is a no-op that does not rebuild.
+    let builds_before = h.db.recent_builds(100).unwrap().len();
+    assert!(h
+        .pipeline
+        .rename_web_article(&slug, "New Web Title")
+        .unwrap());
+    assert_eq!(h.db.recent_builds(100).unwrap().len(), builds_before);
+}
+
+#[test]
+fn web_rename_build_failure_rolls_back_title() {
+    let h = harness(
+        Arc::new(ArticleFetcher {
+            title: "Sticky Web",
+        }),
+        None,
+        None,
+    );
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/sticky-web")
+        .unwrap();
+    let slug = outcome.web.slug;
+
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h
+        .pipeline
+        .rename_web_article(&slug, "Should Not Stick")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    let row = h.db.get_web(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "Sticky Web");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("web")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# Sticky Web\n"), "{md}");
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}
+
+// --- TestStatus ------------------------------------------------------------------------------
+
+#[test]
+fn status_counts_and_ok() {
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &SAMPLE_LINES,
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    h.pipeline.process_paper(&pdf).unwrap();
+    h.db.insert_web_article(&WebRecord {
+        slug: "s".to_string(),
+        url: "https://example.com/s".to_string(),
+        title: "S".to_string(),
+        markdown_path: "web/s.md".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    })
+    .unwrap();
+
+    let status = h.pipeline.status().unwrap();
+    assert!(status.ok);
+    assert!(!status.processing);
+    assert_eq!(status.paper_count, 1);
+    assert_eq!(status.document_count, 0);
+    assert_eq!(status.web_count, 1);
+    assert!(status.data_dir_bytes > 0);
+    assert!(status.static_dir_bytes > 0);
+    let last = status.last_build.unwrap();
+    assert_eq!(last.status, "success");
+}
+
+// --- TestEnsureInitialBook --------------------------------------------------------------------
+
+#[test]
+fn initial_book_builds_on_fresh_volume() {
+    let h = paper_harness();
+    let book = h.settings.static_dir.join("book");
+    assert!(!book.exists());
+
+    h.pipeline.ensure_initial_book();
+
+    assert!(book.is_dir());
+    // The in-process generator renders src/index.md to book/index.html.
+    assert!(book.join("index.html").is_file());
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.message, "initial build");
+    // No stale staged work dirs are left behind.
+    assert_work_clean(&h);
+}
+
+#[test]
+fn initial_book_builds_even_when_db_rows_have_no_markdown() {
+    // Regression: static volume recreated while the data volume survived.
+    //
+    // The startup build derives SUMMARY entries from the database, but the
+    // Markdown content lives in the static tree. Rows whose files are gone
+    // must be skipped (with a warning) instead of failing the whole build and
+    // leaving the reader with nothing to serve.
+    let h = paper_harness();
+    h.db.insert_web_article(&WebRecord {
+        slug: "ghost-article".to_string(),
+        url: "https://example.com/ghost".to_string(),
+        title: "Ghost Article".to_string(),
+        markdown_path: "web/ghost-article.md".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    })
+    .unwrap();
+
+    h.pipeline.ensure_initial_book(); // must not raise
+
+    let book = h.settings.static_dir.join("book");
+    assert!(book.join("index.html").is_file());
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    // The dangling row is dropped from the SUMMARY but kept in the DB, so the
+    // admin UI can still list and clean it up.
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(!summary.contains("web/ghost-article.md"));
+    assert!(!summary.contains("Ghost Article"));
+    assert_eq!(h.db.count_webs().unwrap(), 1);
+}
+
+#[test]
+fn initial_book_is_noop_when_book_already_exists() {
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    let builds_after_first = h.db.recent_builds(100).unwrap().len();
+    assert_eq!(builds_after_first, 1);
+
+    h.pipeline.ensure_initial_book(); // second call: book exists -> no-op
+    let builds_after_second = h.db.recent_builds(100).unwrap().len();
+    assert_eq!(builds_after_second, builds_after_first);
+    let second = h.db.last_build().unwrap().unwrap();
+    assert_eq!(second.message, "initial build");
+}
+
+#[test]
+fn initial_book_build_failure_is_swallowed_and_nothing_servable() {
+    // Delete the live theme CSS so the startup build fails.
+    let h = paper_harness();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    h.pipeline.ensure_initial_book(); // must not raise
+
+    assert!(!h.settings.static_dir.join("book").exists());
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "error");
+}
+
+#[test]
+fn initial_book_rebuilds_when_live_theme_is_newer() {
+    // Image upgrade: entrypoint re-syncs static/theme, built book is stale.
+    //
+    // Regression for the CSS-kept-returning bug: after `up --build` the fresh
+    // volume's `static/theme` holds the image's new CSS, but the `book/theme`
+    // baked into the last build is the old one. The startup build must refresh
+    // it instead of no-op'ing on `book/` existing.
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    let live_css = h.settings.static_dir.join("theme").join("style.css");
+    let baked_css = h
+        .settings
+        .static_dir
+        .join("book")
+        .join("theme")
+        .join("style.css");
+    assert_eq!(read(&baked_css), read(&live_css));
+
+    // Simulate the entrypoint's per-boot re-sync from a newer image.
+    fs::write(&live_css, "body { font-style: italic; }\n").unwrap();
+
+    h.pipeline.ensure_initial_book();
+
+    assert_eq!(read(&baked_css), "body { font-style: italic; }\n");
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.message, "initial build (theme refresh)");
+}
+
+#[test]
+fn initial_book_rebuilds_when_book_theme_is_missing() {
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    let builds_after_first = h.db.recent_builds(100).unwrap().len();
+    assert_eq!(builds_after_first, 1);
+
+    // An older build may not have copied the theme into book/ at all; an
+    // empty baked fingerprint must still differ from the live theme.
+    fs::remove_dir_all(h.settings.static_dir.join("book").join("theme")).unwrap();
+
+    h.pipeline.ensure_initial_book();
+
+    assert!(h
+        .settings
+        .static_dir
+        .join("book")
+        .join("theme")
+        .join("style.css")
+        .is_file());
+    assert_eq!(
+        h.db.recent_builds(100).unwrap().len(),
+        builds_after_first + 1
+    );
+}
+
+// --- TestEnsureInitialBookUpgradeRefresh ------------------------------------------------------
+
+#[test]
+fn initial_book_rebuilds_when_the_recorded_build_fingerprint_is_stale() {
+    // Regression: the served manage.html lagged the binary.
+    //
+    // The generated site (including manage.html) is rendered by the backend
+    // binary, so a book built by an older binary is stale even when its
+    // theme matches — e.g. after an image upgrade that adds a manage-page
+    // form. A recorded fingerprint differing from the running binary must
+    // trigger the startup refresh, and the refresh must record the current
+    // fingerprint so the following startup is a no-op again.
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    let builds_after_first = h.db.recent_builds(100).unwrap().len();
+    assert_eq!(builds_after_first, 1);
+
+    // Simulate a book built by a different (older) binary.
+    let fp_path = h.settings.data_dir.join("build-fingerprint");
+    assert!(fp_path.is_file());
+    fs::write(&fp_path, "0".repeat(64)).unwrap();
+
+    h.pipeline.ensure_initial_book();
+
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.message, "initial build (upgrade refresh)");
+    assert_ne!(read(&fp_path).trim(), "0".repeat(64));
+
+    h.pipeline.ensure_initial_book(); // fingerprint current -> no-op
+    assert_eq!(
+        h.db.recent_builds(100).unwrap().len(),
+        builds_after_first + 1
+    );
+}
+
+#[test]
+fn initial_book_rebuilds_when_no_build_fingerprint_is_recorded() {
+    // The upgrade path onto the mechanism: existing books predate the
+    // fingerprint file, so a missing record must refresh them once.
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    fs::remove_file(h.settings.data_dir.join("build-fingerprint")).unwrap();
+
+    h.pipeline.ensure_initial_book();
+
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.message, "initial build (upgrade refresh)");
+    assert!(h.settings.data_dir.join("build-fingerprint").is_file());
+}
+
+#[test]
+fn a_failed_build_does_not_record_the_fingerprint() {
+    // Recording a failed build would make the startup check believe the
+    // stale book is current and never refresh it.
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+    fs::write(
+        h.settings.data_dir.join("build-fingerprint"),
+        "0".repeat(64),
+    )
+    .unwrap();
+
+    // Stale fingerprint + broken theme: the rebuild fails ...
+    h.pipeline.ensure_initial_book();
+
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "error");
+    // ... and the stale fingerprint survives, so the next startup refreshes.
+    assert_eq!(
+        read(&h.settings.data_dir.join("build-fingerprint")).trim(),
+        "0".repeat(64)
+    );
+}
+
+#[test]
+fn concurrent_duplicate_doi_papers_reject_second_under_lock() {
+    use std::sync::Barrier;
+
+    struct SlowBarrierCleaner(Barrier);
+    impl Cleaner for SlowBarrierCleaner {
+        fn clean(&self, body_markdown: &str) -> Option<String> {
+            // Force both concurrent requests to pass the pre-lock DOI check
+            // before either reaches the lock.
+            self.0.wait();
+            Some(body_markdown.to_string())
+        }
+    }
+
+    let h = harness(
+        Arc::new(NoopFetcher),
+        Some(Arc::new(SlowBarrierCleaner(Barrier::new(2)))),
+        None,
+    );
+    let pdf = Arc::new(build_pdf(
+        &SAMPLE_LINES,
+        Some("Concurrent Paper"),
+        Some("A. Author"),
+    ));
+    let pipeline = Arc::new(h.pipeline);
+
+    let (r1, r2) = std::thread::scope(|s| {
+        let p1 = Arc::clone(&pipeline);
+        let b1 = Arc::clone(&pdf);
+        let j1 = s.spawn(move || p1.process_paper(&b1));
+
+        let p2 = Arc::clone(&pipeline);
+        let b2 = Arc::clone(&pdf);
+        let j2 = s.spawn(move || p2.process_paper(&b2));
+
+        (j1.join().unwrap(), j2.join().unwrap())
+    });
+
+    let results = [r1, r2];
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let dup_count = results
+        .iter()
+        .filter(|r| matches!(r, Err(PipelineError::DuplicatePaper(_))))
+        .count();
+    assert_eq!(ok_count, 1);
+    assert_eq!(dup_count, 1);
+    assert_eq!(h.db.list_papers().unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_same_title_papers_without_doi_get_distinct_slugs() {
+    use std::sync::Barrier;
+
+    struct SlowBarrierCleaner(Barrier);
+    impl Cleaner for SlowBarrierCleaner {
+        fn clean(&self, body_markdown: &str) -> Option<String> {
+            self.0.wait();
+            Some(body_markdown.to_string())
+        }
+    }
+
+    let h = harness(
+        Arc::new(NoopFetcher),
+        Some(Arc::new(SlowBarrierCleaner(Barrier::new(2)))),
+        None,
+    );
+    let pdf = Arc::new(build_pdf(
+        &["Plain body without DOI 2026"],
+        Some("Same Title"),
+        None,
+    ));
+    let pipeline = Arc::new(h.pipeline);
+
+    let (r1, r2) = std::thread::scope(|s| {
+        let p1 = Arc::clone(&pipeline);
+        let b1 = Arc::clone(&pdf);
+        let j1 = s.spawn(move || p1.process_paper(&b1));
+
+        let p2 = Arc::clone(&pipeline);
+        let b2 = Arc::clone(&pdf);
+        let j2 = s.spawn(move || p2.process_paper(&b2));
+
+        (j1.join().unwrap(), j2.join().unwrap())
+    });
+
+    let mut slugs = vec![r1.unwrap().paper.slug, r2.unwrap().paper.slug];
+    slugs.sort();
+    assert_eq!(slugs, vec!["same-title", "same-title-2"]);
+}
+
+// --- TestProcessDocument ---------------------------------------------------------------
+
+#[test]
+fn markdown_and_text_documents_are_stored_as_is() {
+    // The default harness's converter transport panics on any call, so a
+    // successful run proves native formats never touch the sidecar.
+    let h = paper_harness();
+
+    let outcome = h
+        .pipeline
+        .process_document("team-notes.md", b"# Notes\n\nHello **world**.\n")
+        .unwrap();
+    assert_eq!(outcome.document.slug, "team-notes");
+    assert_eq!(outcome.document.title, "team-notes");
+    assert_eq!(outcome.document.format, "md");
+    assert_eq!(outcome.reader_url, "/documents/team-notes.html");
+
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join("team-notes.md"),
+    );
+    assert!(md.starts_with("# team-notes\n\n| Field | Value |"), "{md}");
+    assert!(md.contains("| Format | md |"), "{md}");
+    // The content is stored as-is (only the trailing newline is normalized).
+    assert!(md.contains("Hello **world**."), "{md}");
+
+    // The built page and the SUMMARY entry exist, and the row is registered.
+    assert!(h
+        .settings
+        .static_dir
+        .join("book")
+        .join("documents")
+        .join("team-notes.html")
+        .is_file());
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(
+        summary.contains("- [team-notes](documents/team-notes.md)"),
+        "{summary}"
+    );
+    assert!(h.db.get_document("team-notes").unwrap().is_some());
+    assert_work_clean(&h);
+
+    // Plain text works the same way.
+    let txt = h
+        .pipeline
+        .process_document("scratch.txt", b"plain text body")
+        .unwrap();
+    assert_eq!(txt.document.slug, "scratch");
+    assert_eq!(txt.document.format, "txt");
+    let txt_md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join("scratch.md"),
+    );
+    assert!(txt_md.contains("plain text body"), "{txt_md}");
+}
+
+#[test]
+fn sidecar_document_happy_path_uses_converter_output_and_title() {
+    let (h, transport) = doc_harness(vec![ok_conversion(
+        "# Deck\n\nSlide one content.",
+        "Quarterly Deck",
+        ".pptx",
+    )]);
+
+    let outcome = h
+        .pipeline
+        .process_document("deck.pptx", b"fake-pptx-bytes")
+        .unwrap();
+
+    // The sidecar saw the raw bytes and the file name, nothing else.
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].filename, "deck.pptx");
+    assert_eq!(calls[0].bytes, b"fake-pptx-bytes");
+    assert_eq!(calls[0].url, "http://converter.test/convert");
+
+    // The converter's title wins over the file stem; the format is recorded.
+    assert_eq!(outcome.document.title, "Quarterly Deck");
+    assert_eq!(outcome.document.slug, "quarterly-deck");
+    assert_eq!(outcome.document.format, "pptx");
+
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join("quarterly-deck.md"),
+    );
+    assert!(md.starts_with("# Quarterly Deck\n"), "{md}");
+    assert!(md.contains("| Format | pptx |"), "{md}");
+    assert!(md.contains("Slide one content."), "{md}");
+    assert!(h.db.get_document("quarterly-deck").unwrap().is_some());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn document_title_falls_back_to_the_file_stem() {
+    let (h, _transport) = doc_harness(vec![ok_conversion("body only", "", ".docx")]);
+    let outcome = h
+        .pipeline
+        .process_document("my report.docx", b"bytes")
+        .unwrap();
+    assert_eq!(outcome.document.title, "my report");
+    assert_eq!(outcome.document.slug, "my-report");
+}
+
+#[test]
+fn pdf_and_unknown_extensions_are_rejected_before_conversion() {
+    // PDFs belong to the paper pipeline; unknown types never reach the
+    // converter (the empty-script transport would panic).
+    let h = paper_harness();
+    let err = h
+        .pipeline
+        .process_document("paper.pdf", b"%PDF-1.4")
+        .unwrap_err();
+    match err {
+        PipelineError::Document(DocumentError::Unsupported(msg)) => {
+            assert!(msg.contains(".pdf"), "{msg}");
+            assert!(msg.contains("docx"), "{msg}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+    let err = h
+        .pipeline
+        .process_document("payload.exe", b"MZ")
+        .unwrap_err();
+    assert!(
+        matches!(err, PipelineError::Document(DocumentError::Unsupported(_))),
+        "{err:?}"
+    );
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+    assert!(h.db.last_build().unwrap().is_none());
+}
+
+#[test]
+fn empty_upload_and_extensionless_files_are_rejected() {
+    let h = paper_harness();
+    let err = h.pipeline.process_document("notes.md", b"").unwrap_err();
+    match err {
+        PipelineError::Document(DocumentError::BadUpload(msg)) => {
+            assert!(msg.contains("empty"), "{msg}");
+        }
+        other => panic!("expected BadUpload, got {other:?}"),
+    }
+    let err = h.pipeline.process_document("README", b"text").unwrap_err();
+    assert!(
+        matches!(err, PipelineError::Document(DocumentError::BadUpload(_))),
+        "{err:?}"
+    );
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+}
+
+#[test]
+fn conversion_failure_records_nothing() {
+    let (h, _transport) = doc_harness(vec![Ok((
+        422,
+        r#"{"detail": "File conversion failed"}"#.to_string(),
+    ))]);
+    let err = h
+        .pipeline
+        .process_document("corrupt.docx", b"not-a-docx")
+        .unwrap_err();
+    match err {
+        PipelineError::Document(DocumentError::Conversion(detail)) => {
+            assert!(detail.contains("File conversion failed"), "{detail}");
+        }
+        other => panic!("expected Conversion, got {other:?}"),
+    }
+    // No partial content anywhere: no row, no build, no file.
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+    assert!(h.db.last_build().unwrap().is_none());
+    let documents_dir = h.settings.static_dir.join("src").join("documents");
+    assert!(fs::read_dir(documents_dir).unwrap().next().is_none());
+}
+
+#[test]
+fn converter_unreachable_and_sidecar_failures_record_nothing() {
+    let (h, _transport) = doc_harness(vec![Err("connection refused".to_string())]);
+    let err = h
+        .pipeline
+        .process_document("deck.pptx", b"bytes")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PipelineError::Document(DocumentError::ConverterUnavailable(_))
+        ),
+        "{err:?}"
+    );
+
+    let (h2, _transport2) = doc_harness(vec![Ok((
+        500,
+        r#"{"detail": "internal conversion error"}"#.to_string(),
+    ))]);
+    let err = h2
+        .pipeline
+        .process_document("deck.pptx", b"bytes")
+        .unwrap_err();
+    match err {
+        PipelineError::Document(DocumentError::ConverterUnavailable(msg)) => {
+            assert!(msg.contains("500"), "{msg}");
+        }
+        other => panic!("expected ConverterUnavailable, got {other:?}"),
+    }
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+    assert_eq!(h2.db.count_documents().unwrap(), 0);
+}
+
+#[test]
+fn empty_conversion_output_is_rejected() {
+    // A 200 with no text is a failed conversion, not an empty document.
+    let (h, _transport) = doc_harness(vec![ok_conversion("   ", "Empty", ".docx")]);
+    let err = h
+        .pipeline
+        .process_document("empty.docx", b"bytes")
+        .unwrap_err();
+    match err {
+        PipelineError::Document(DocumentError::Conversion(msg)) => {
+            assert!(msg.contains("no text"), "{msg}");
+        }
+        other => panic!("expected Conversion, got {other:?}"),
+    }
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+}
+
+#[test]
+fn sidecar_size_cap_maps_to_too_large() {
+    // The API layer pre-checks MAX_UPLOAD_MB, so reaching the sidecar's own
+    // cap means a config mismatch — it must still surface as 413-shaped.
+    let (h, _transport) = doc_harness(vec![Ok((
+        413,
+        r#"{"detail": "body exceeds the 1 MB limit"}"#.to_string(),
+    ))]);
+    let err = h
+        .pipeline
+        .process_document("big.xlsx", b"bytes")
+        .unwrap_err();
+    assert!(
+        matches!(err, PipelineError::Document(DocumentError::TooLarge(_))),
+        "{err:?}"
+    );
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+}
+
+#[test]
+fn document_slug_collision_gets_suffix() {
+    // No natural unique key: a re-upload gets the next free suffix, like
+    // papers without a DOI.
+    let h = paper_harness();
+    let first = h.pipeline.process_document("notes.md", b"# One\n").unwrap();
+    let second = h.pipeline.process_document("notes.md", b"# Two\n").unwrap();
+    assert_eq!(first.document.slug, "notes");
+    assert_eq!(second.document.slug, "notes-2");
+    assert!(h.db.get_document("notes-2").unwrap().is_some());
+}
+
+#[test]
+fn document_failed_build_rolls_back_row_and_discards_work() {
+    let h = paper_harness();
+    // Delete the live theme CSS: the staged build refuses to run without it.
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h
+        .pipeline
+        .process_document("notes.md", b"# Body\n")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+    let documents_dir = h.settings.static_dir.join("src").join("documents");
+    assert!(fs::read_dir(documents_dir).unwrap().next().is_none());
+    assert_eq!(h.db.count_documents().unwrap(), 0);
+    assert_work_clean(&h);
+}
+
+// --- TestDeleteDocument --------------------------------------------------------------------
+
+#[test]
+fn document_delete_removes_file_and_row() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_document("deletable.md", b"# Bye\n")
+        .unwrap();
+    let slug = outcome.document.slug;
+
+    assert!(h.pipeline.delete_document(&slug).unwrap());
+    assert!(h.db.get_document(&slug).unwrap().is_none());
+    assert!(!h
+        .settings
+        .static_dir
+        .join("src")
+        .join("documents")
+        .join(format!("{slug}.md"))
+        .exists());
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(!summary.contains(format!("documents/{slug}.md").as_str()));
+    assert!(!h.pipeline.delete_document(&slug).unwrap());
+}
+
+#[test]
+fn document_delete_build_failure_rolls_back_db_row() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_document("sticky.md", b"# Body\n")
+        .unwrap();
+    let slug = outcome.document.slug;
+
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h.pipeline.delete_document(&slug).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The live book still has the document and the database row was restored.
+    assert!(h.db.get_document(&slug).unwrap().is_some());
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("documents")
+        .join(format!("{slug}.md"))
+        .is_file());
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}
+
+// --- TestRenameDocument ---------------------------------------------------------------------
+
+#[test]
+fn document_rename_updates_heading_db_summary_and_book() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_document("renameable.md", b"# Old\n")
+        .unwrap();
+    let slug = outcome.document.slug;
+
+    assert!(h.pipeline.rename_document(&slug, "New Doc Title").unwrap());
+
+    let row = h.db.get_document(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "New Doc Title");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# New Doc Title\n"), "{md}");
+    let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
+    assert!(summary.contains(&format!("- [New Doc Title](documents/{slug}.md)")));
+    let built = read(
+        &h.settings
+            .static_dir
+            .join("book")
+            .join("documents")
+            .join(format!("{slug}.html")),
+    );
+    assert!(built.contains("New Doc Title"));
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "success");
+
+    assert!(!h.pipeline.rename_document("nope", "x").unwrap());
+    // Same-title rename is a no-op that does not rebuild.
+    let builds_before = h.db.recent_builds(100).unwrap().len();
+    assert!(h.pipeline.rename_document(&slug, "New Doc Title").unwrap());
+    assert_eq!(h.db.recent_builds(100).unwrap().len(), builds_before);
+}
+
+#[test]
+fn document_rename_build_failure_rolls_back_title() {
+    let h = paper_harness();
+    let outcome = h
+        .pipeline
+        .process_document("sticky-doc.md", b"# Body\n")
+        .unwrap();
+    let slug = outcome.document.slug;
+
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h
+        .pipeline
+        .rename_document(&slug, "Should Not Stick")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    let row = h.db.get_document(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "sticky-doc");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# sticky-doc\n"), "{md}");
+    let last = h.db.last_build().unwrap().unwrap();
+    assert_eq!(last.status, "error");
+}

@@ -1,0 +1,56 @@
+# Paperflow reader — read-only static e-ink reader (port 8080)
+#
+# Serves the built site (static/book) with nginx from the shared static
+# volume; the content is produced by the backend, so this file includes
+# docker/backend/docker-compose.yml and starts the reader only once the backend is
+# healthy.
+#
+# Standalone deployment: `docker compose up --build` from this directory
+# brings up the reader plus its backend dependency under project
+# `paperflow-reader` (state in the storage/ directories at the repo root).
+# The repo-root docker-compose.yml includes this file for the full stack;
+# the root project name then overrides this one.
+name: paperflow-reader
+
+include:
+  - ../docker/backend/docker-compose.yml
+
+services:
+  reader:
+    build:
+      context: ..
+      dockerfile: reader/Dockerfile
+    image: paperflow-reader
+    read_only: true
+    # nginx working dirs (read-only root filesystem):
+    # /var/cache/nginx (body/proxy temp), /var/run (pid), /var/log/nginx.
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+      - /var/log/nginx
+    environment:
+      # Optional HTTP basic auth for the management page and the /api/
+      # proxy (both locations share one realm; the entrypoint writes the
+      # htpasswd file and the auth snippet it includes). Left empty by
+      # default: the admin surface stays open, as before.
+      MANAGE_USER: ${MANAGE_USER:-}
+      MANAGE_PASSWORD: ${MANAGE_PASSWORD:-}
+    volumes:
+      # Read-only bind of the repo-root storage/static directory (path
+      # relative to this file); the backend produces the content there.
+      - ../storage/static:/static:ro
+    ports:
+      - "${READER_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "wget -q --spider http://127.0.0.1:8080/"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped

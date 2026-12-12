@@ -1,0 +1,269 @@
+# Paperflow
+
+Paperflow is a self-hosted knowledge hub for e-ink devices. It converts papers,
+web articles, office documents and e-books into Markdown and publishes them as
+a static, zero-JavaScript website optimized for Kindle and older browsers.
+
+Content can be managed through a web interface, REST API or optional Telegram bot.
+The stack runs with Docker Compose.
+
+## Quick start
+
+Requires Docker with the Compose plugin. From the repository root:
+
+```bash
+cp .env.example .env  # Optional: defaults work out of the box
+# Start backend, converter and reader
+docker compose up --build
+# Alternatively, include the Telegram bot
+docker compose --profile bot up --build
+```
+
+Wait for the backend and reader to become healthy. The first startup seeds
+persistent storage and builds the site automatically.
+
+| Service | URL |
+|---|---|
+| Reader | http://localhost:8080 |
+| Management | http://localhost:8080/manage.html |
+| Backend API | http://localhost:8000 |
+
+Set `TELEGRAM_BOT_TOKEN` to enable the bot; without a token it remains idle.
+The bot profile can also be enabled with `COMPOSE_PROFILES=bot` in `.env`.
+
+## Requirements
+
+This section defines the intended behavior of Paperflow. Implementation
+discrepancies must be documented rather than silently changing requirements.
+
+### 3. Ingestion pipelines
+
+All pipelines publish Markdown to the source tree, update `SUMMARY.md` and
+rebuild the static site in-process. The library is organized into Papers, Web
+and Documents.
+
+#### Pipeline A: Papers
+
+- Accept PDF uploads through the API, management page or Telegram bot.
+- Extract Markdown and metadata (title, authors, year, venue and DOI) from the PDF without external lookups.
+- Optionally generate a comprehensive LLM summary covering key takeaways, abstract, background and conclusions. Prepend it under **Generated Summary**; publish the extracted content even if summarization fails.
+- Store metadata in SQLite and reference `src/papers/<slug>.md`, with a metadata table at the beginning of the page. Do not retain the original PDF.
+- Reject duplicate DOIs with HTTP 409 and a visible error in the management UI. Papers without a DOI may receive suffixed slugs (`-2`, `-3`, …).
+
+#### Pipeline B: Web articles
+
+- Accept a URL, fetch the page and convert its article body to Markdown without crawling other pages.
+- Store the URL in SQLite and publish to `src/web/<slug>.md`.
+- Reject duplicate URLs with HTTP 409 and a visible UI error. Retain published content until explicitly deleted.
+
+#### Pipeline C: Documents and e-books
+
+- Accept `.docx`, `.pptx`, `.xlsx`, `.epub`, `.md` and `.txt` uploads.
+- Convert office formats and EPUB using the converter service; store Markdown and plain text as-is.
+- Persist records in SQLite and publish to `src/documents/<slug>.md`.
+- Documents have no natural unique key: repeated titles receive suffixed slugs rather than duplicate errors.
+- Apply `MAX_UPLOAD_MB` to papers and documents alike. Reject failed conversions with an appropriate HTTP error; never publish partial content.
+
+#### Pipeline D: Management
+
+Provide a REST API and a zero-JS management page (`manage.html`) for uploading
+papers and documents, ingesting URLs, and managing stored content. The book
+itself serves as the library inspector. Forms wait for processing and the site
+rebuild to complete, then receive HTTP 303 redirects to the management page.
+There is no separate administrative application or client-side progress bar.
+
+### 4. Technical constraints
+
+- All generated pages must be usable without JavaScript.
+- Persist SQLite state, Markdown sources and generated output. Preserve compatibility with existing storage and the SQLite schema.
+- The backend coordinates all source-tree changes and site builds. Serialize ingestion and stage changes in a temporary directory before committing them atomically to the source tree.
+- Failed fetches, conversions and builds must not corrupt existing content or expose partial output. Discard unfinished temporary work on restart.
+- Keep the converter internal, stateless, size-capped and isolated: no published ports, plugins, LLM calls or network egress. Rust accesses it over HTTP only.
+- The reader serves generated files read-only; content mutations go through the backend API.
+- Configure deployment through environment variables, with Compose health checks and restart policies.
+
+### 5. Reader and scope
+
+#### D. E-ink reader
+
+Use a forced-light, high-contrast, monospace theme with vendored fonts, a
+structured table of contents and book-style pagination. Navigation must work
+without JavaScript on older browsers and Kindle devices.
+
+OCR for scanned PDFs and automatic paper retrieval from arXiv or other sources
+are outside the current scope.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Browser["Browser / e-ink device"] --> Reader["Reader :8080 (nginx)"]
+    Reader -->|"/api/* proxy"| Backend["Backend :8000 (Rust / axum)"]
+    Telegram["Telegram"] --> Bot["Bot (optional)"]
+    Bot -->|HTTP| Backend
+    Backend -->|HTTP| Converter["Converter :8000 (internal, markitdown)"]
+    Backend --> Storage["SQLite + Markdown + site build"]
+    Storage -->|Read-only site| Reader
+```
+
+| Component | Responsibility |
+|---|---|
+| `crates/api` | HTTP API, ingestion, PDF processing (including Pdfium), optional LLM summarization, persistence, site and management-page generation |
+| `crates/core` | Shared configuration, models, SQLite access, slug and time helpers |
+| `crates/bot` | Optional Telegram long-polling ingress; backend access exclusively over HTTP |
+| `converter/` | Internal Python/markitdown service converting PDF, DOCX, PPTX, XLSX and EPUB byte streams to Markdown |
+| `reader/` | nginx static server and API proxy; serves the generated book and management page |
+| `reader/static/` | Markdown source (`src/`), theme (`theme/`) and generated site (`book/`) |
+
+The backend and bot use multi-stage Rust images under `docker/backend/` and
+`docker/bot/`. The converter and reader have their own Dockerfiles and Compose
+files. The root `docker-compose.yml` includes all four services as the
+`paperflow` project. The bot is opt-in. The reader and bot Compose files can
+also be run independently and include their dependencies automatically.
+
+## Managing content
+
+Open `/manage.html` using the **Manage** link in the reader hub. Upload a file,
+submit an article URL, or use the rename/delete forms. Successful submissions
+redirect to `{READER_URL}/manage.html` after rebuilding the site.
+
+In Compose, `PUBLIC_API_URL` points to the reader origin, whose nginx proxies
+`/api/*` to the backend. This keeps browser forms same-origin. JSON clients
+without `Accept: text/html` receive normal JSON responses.
+
+### Telegram
+
+The optional bot accepts PDFs, supported documents and article links, forwards
+them to the corresponding API endpoints and replies with the reader link.
+Telegram uploads are capped at 20 MB. Configure the token and optional user
+allowlist in `.env`. The bot publishes no ports.
+
+### API reference
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/papers/upload` | Upload PDF |
+| GET | `/api/papers` | List papers |
+| DELETE | `/api/papers/{slug}` | Delete paper |
+| POST | `/api/documents/upload` | Upload document |
+| GET | `/api/documents` | List documents |
+| GET | `/api/documents/{slug}` | Retrieve document |
+| DELETE | `/api/documents/{slug}` | Delete document |
+| POST | `/api/documents/{slug}/rename` | Rename document |
+| POST | `/api/web` | Ingest article URL |
+| GET | `/api/web` | List articles |
+| DELETE | `/api/web/{slug}` | Delete article |
+| GET | `/api/system/status` | Pipeline health, storage and build status |
+| GET | `/health` | Liveness probe (no database access) |
+
+```bash
+curl -F 'file=@paper.pdf' http://localhost:8000/api/papers/upload
+curl -F 'file=@notes.md' http://localhost:8000/api/documents/upload
+curl -H 'Content-Type: application/json' \
+     -d '{"url":"https://example.com/article"}' http://localhost:8000/api/web
+curl http://localhost:8000/api/system/status
+curl http://localhost:8000/health
+```
+
+## Configuration
+
+See `.env.example` for the full annotated list.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TZ` | `UTC` | IANA timezone for logs and startup diagnostics |
+| `SITE_TITLE` | `Paperflow` | Reader title and hub name |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Optional OpenAI-compatible summarization endpoint, key and model |
+| `ENABLE_SUMMARIZATION` | empty (auto) | `true`/`false`; auto enables when `OPENAI_BASE_URL` is set |
+| `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Published host ports |
+| `MAX_UPLOAD_MB` | `50` | Paper and document upload limit |
+| `TELEGRAM_BOT_TOKEN` | empty | Bot token; empty disables bot |
+| `TELEGRAM_ALLOWED_USER_IDS` | empty | Comma-separated IDs or case-insensitive `@usernames`; empty allows anyone. Prefer stable IDs |
+| `PAPERFLOW_API_URL` | `http://127.0.0.1:8000` | Backend URL for bot; Compose uses `http://backend:8000` |
+| `READER_URL` | `http://localhost:8080` | Browser-facing reader URL for redirects and bot links |
+| `PUBLIC_API_URL` | `http://localhost:8000` | Browser-facing API URL; use reader origin in Compose |
+| `MANAGE_USER` / `MANAGE_PASSWORD` | empty | Optional management basic authentication |
+| `CONVERTER_URL` | Compose: `http://converter:8000` | Internal conversion service URL |
+
+Compose sets `DATA_DIR=/data` and `STATIC_DIR=/static`. Standalone Compose
+runs from `reader/` or `docker/bot/` use their own `.env` if present.
+
+### Access control
+
+Set both `MANAGE_USER` and `MANAGE_PASSWORD` to enable HTTP basic authentication
+for `manage.html` and the reader's `/api/` proxy. nginx generates the htpasswd
+file at startup and uses a shared authentication realm. The book remains public
+and the bot continues to access the backend directly.
+
+**Important:** the published backend port (8000) is not protected by this
+reader-side authentication. Restrict access to it if authentication is required.
+Use `curl -u '<user>:<password>' http://localhost:8080/api/...` for authenticated
+API requests through the reader. Never commit real credentials.
+
+## Persistence and maintenance
+
+| Host directory | Contents | Access |
+|---|---|---|
+| `storage/data` | SQLite and transient build workspace | Backend read-write (`/data`) |
+| `storage/static` | Markdown sources, theme and built site | Backend read-write, reader read-only (`/static`) |
+
+Empty storage directories are seeded automatically on first boot.
+
+### Backup and restore
+
+Stop the stack before copying state to avoid concurrent writes:
+
+```bash
+docker compose down
+tar czf paperflow-backup-$(date +%F).tar.gz storage/
+docker compose up -d
+```
+
+If using the bot profile, include it when restarting. To restore, stop the stack,
+extract the archive so `storage/` is in place, and restart.
+
+### Theme and image updates
+
+Edit `reader/static/theme/` and rebuild:
+
+```bash
+docker compose up -d --build
+```
+
+The theme is baked into the backend image and synchronized into persistent
+storage on every boot. A plain `docker compose up` reuses the old image.
+The backend rebuilds the site on startup when output is missing or the theme
+or backend binary fingerprint has changed.
+
+## Local development
+
+Use a recent stable Rust toolchain (edition 2021). Site generation is in-process.
+Pdfium is loaded at runtime: install the platform's `libpdfium` (8179 series)
+under `crates/api/vendor/pdfium/lib/` or set `PDFIUM_LIB_PATH` to its directory.
+See `crates/api/vendor/pdfium/README.md` for details. Conversion-backed ingestion
+also requires a reachable converter service.
+
+```bash
+cargo run -p paperflow-api
+cargo run -p paperflow-bot  # Requires TELEGRAM_BOT_TOKEN
+```
+
+Local state defaults to `data/` and `reader/static/`. Generated `book/` output
+is ignored by Git. Tests live alongside modules and in `crates/*/tests/`;
+the documented unit tests use local fixtures and mocked HTTP transports.
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
+cargo audit
+```
+
+See `AGENTS.md` for engineering and Git conventions.
+
+## Verification status
+
+The existing documentation records successful arm64 Docker builds and
+end-to-end checks for startup, PDF and web ingestion, duplicate rejection,
+reader/API proxying and persistence across restarts. Live Telegram verification
+remains pending a bot token.

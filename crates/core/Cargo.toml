@@ -1,0 +1,16 @@
+[package]
+name = "paperflow-core"
+version.workspace = true
+edition.workspace = true
+description = "Shared domain types, configuration and SQLite persistence for Paperflow."
+
+[dependencies]
+serde.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,2 @@
+# Keep this directory in the repo: it is bind-mounted into the backend
+# container as /data (SQLite database + in-flight build work dir).

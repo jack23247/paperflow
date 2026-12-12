@@ -1,0 +1,1254 @@
+//! Processing engine: coordinates papers, documents, web articles and site
+//! builds (port of `backend/orchestrator.py`).
+//!
+//! All operations that mutate the book tree share one global processing lock,
+//! so paper processing and web-article publishing never run concurrently and
+//! the staged-tree protocol ([`crate::site_coord::BookCoordinator`]) can
+//! assume exclusive access. PDF extraction, LLM summarization, article
+//! fetching and document conversion happen outside the lock; only the
+//! stage/build/commit section holds it, keeping paper and web jobs strictly
+//! serialized.
+//!
+//! Failure policy: any per-paper or per-article failure is
+//! isolated and recorded; the live book is never corrupted — a failed job
+//! simply leaves the previous commit in place.
+//!
+//! The pipeline is synchronous (mirroring the Python original): the axum
+//! handlers wrap the calls in `spawn_blocking`, so the std [`Mutex`] processing
+//! lock is never held across an await point.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use paperflow_core::config::Settings;
+use paperflow_core::db::Database;
+use paperflow_core::models::{
+    BuildRecord, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord, WebRecord,
+};
+use paperflow_core::text::{head, slugify};
+use paperflow_core::timeutil::utc_now_iso;
+use sha2::{Digest, Sha256};
+
+use crate::converter::{ConverterClient, ConverterError};
+use crate::documents::{
+    build_document_markdown, document_title, extension_of, is_document_extension, is_native,
+    DOCUMENT_EXTENSIONS,
+};
+use crate::md_clean::MarkdownCleaner;
+use crate::meta_repair::{weak_fields, MetadataRepairer};
+use crate::pdf_extract::{build_paper_markdown, PdfDoc};
+use crate::site_coord::{update_summary_md, BookCoordinator, BuildError};
+use crate::summarize::Summarizer;
+use crate::web_fetch::{build_web_markdown, fetch_article};
+
+/// Injects web-article fetching into the pipeline (tests swap this out).
+pub trait WebFetcher: Send + Sync {
+    /// `(Some(article), "")` on success, `(None, error)` on failure.
+    fn fetch(&self, url: &str) -> (Option<FetchedArticle>, String);
+}
+
+/// Injects the optional Markdown cleanup pass into the pipeline (tests swap
+/// this out; the Python original duck-types `MarkdownCleaner`).
+pub trait Cleaner: Send + Sync {
+    /// Return the cleaned body, or `None` to publish the raw Markdown.
+    fn clean(&self, body_markdown: &str) -> Option<String>;
+}
+
+/// Injects the optional metadata repair pass into the pipeline (tests swap
+/// this out; the Python original duck-types `MetadataRepairer`).
+pub trait Repairer: Send + Sync {
+    /// Return repaired metadata, or `None` to keep the heuristic values.
+    fn repair(
+        &self,
+        first_page: &str,
+        raw_meta: &std::collections::BTreeMap<String, String>,
+        meta: &PaperMetadata,
+    ) -> Option<PaperMetadata>;
+}
+
+impl Cleaner for MarkdownCleaner {
+    fn clean(&self, body_markdown: &str) -> Option<String> {
+        MarkdownCleaner::clean(self, body_markdown)
+    }
+}
+
+impl Repairer for MetadataRepairer {
+    fn repair(
+        &self,
+        first_page: &str,
+        raw_meta: &std::collections::BTreeMap<String, String>,
+        meta: &PaperMetadata,
+    ) -> Option<PaperMetadata> {
+        MetadataRepairer::repair(self, first_page, raw_meta, meta)
+    }
+}
+
+/// The production fetcher: [`crate::web_fetch::fetch_article`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealFetcher;
+
+impl WebFetcher for RealFetcher {
+    fn fetch(&self, url: &str) -> (Option<FetchedArticle>, String) {
+        fetch_article(url)
+    }
+}
+
+/// The submitted PDF could not be processed (corrupt, no pages, ...).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct PaperError(pub String);
+
+/// A web article could not be fetched or produced no readable body.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct WebError(pub String);
+
+/// A document could not be ingested. The variants carry the HTTP semantics
+/// the API layer maps onto responses (Pipeline C: conversion failures reject
+/// with a suitable error and never store partial content):
+/// [`DocumentError::BadUpload`] -> 400, [`DocumentError::Unsupported`] ->
+/// 415, [`DocumentError::TooLarge`] -> 413, [`DocumentError::Conversion`] ->
+/// 422, [`DocumentError::ConverterUnavailable`] -> 502.
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentError {
+    /// The upload itself is malformed (empty file, no extension, no
+    /// derivable title).
+    #[error("{0}")]
+    BadUpload(String),
+    /// The extension is not a document format (PDFs are papers; unknown
+    /// types are refused before anything else runs).
+    #[error("{0}")]
+    Unsupported(String),
+    /// The file (or an archive inside it) exceeded a size/resource limit.
+    #[error("{0}")]
+    TooLarge(String),
+    /// The converter sidecar rejected the file or failed to convert it.
+    #[error("{0}")]
+    Conversion(String),
+    /// The converter sidecar could not be reached or misbehaved.
+    #[error("{0}")]
+    ConverterUnavailable(String),
+}
+
+impl DocumentError {
+    /// Map a converter-client failure onto the pipeline-level variants.
+    fn from_converter(err: ConverterError) -> Self {
+        match err {
+            ConverterError::Rejected { detail } => DocumentError::Conversion(detail),
+            ConverterError::TooLarge { detail } => DocumentError::TooLarge(detail),
+            ConverterError::Unreachable(detail) => DocumentError::ConverterUnavailable(detail),
+            ConverterError::Failed { status, detail } => DocumentError::ConverterUnavailable(
+                format!("converter failed (HTTP {status}): {detail}"),
+            ),
+            ConverterError::BadReply(detail) => DocumentError::ConverterUnavailable(detail),
+        }
+    }
+}
+
+/// Everything a pipeline operation can fail with; the API layer maps each
+/// variant onto its documented HTTP status.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    /// Unreadable/empty PDF or unreadable upload -> 400.
+    #[error("{0}")]
+    Paper(#[from] PaperError),
+    /// A paper with the same DOI is already in the book -> 409 (the API
+    /// builds the detail from the existing record). Boxed to keep the enum
+    /// small (clippy::result_large_err): the record is only carried on this
+    /// rare path.
+    #[error("paper with DOI already stored")]
+    DuplicatePaper(Box<PaperRecord>),
+    /// Unfetchable URL or empty article body -> 400.
+    #[error("{0}")]
+    Web(#[from] WebError),
+    /// A document could not be ingested; see [`DocumentError`] for the
+    /// per-variant HTTP semantics (400/415/413/422/502).
+    #[error(transparent)]
+    Document(#[from] DocumentError),
+    /// A web article from the same URL is already in the book -> 409 (the API
+    /// builds the detail from the existing record). Boxed as above.
+    #[error("article from URL already stored")]
+    DuplicateWeb(Box<WebRecord>),
+    /// Site build/commit failure -> 500 (the paper/article stays unpublished).
+    #[error("{0}")]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Db(#[from] paperflow_core::db::DbError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Successful paper publication.
+#[derive(Debug, Clone)]
+pub struct PaperOutcome {
+    pub paper: PaperRecord,
+    pub reader_url: String,
+    pub has_summary: bool,
+}
+
+/// Successful web-article publication.
+#[derive(Debug, Clone)]
+pub struct WebOutcome {
+    pub web: WebRecord,
+    pub reader_url: String,
+}
+
+/// Successful document publication.
+#[derive(Debug, Clone)]
+pub struct DocumentOutcome {
+    pub document: DocumentRecord,
+    pub reader_url: String,
+}
+
+/// Snapshot of the pipeline health for `GET /api/system/status`.
+#[derive(Debug, Clone)]
+pub struct StatusReport {
+    pub ok: bool,
+    pub processing: bool,
+    pub paper_count: usize,
+    pub document_count: i64,
+    pub web_count: i64,
+    pub last_build: Option<BuildRecord>,
+    pub data_dir_bytes: u64,
+    pub static_dir_bytes: u64,
+}
+
+/// Owns the processing lock and every mutation of the book tree.
+pub struct Pipeline {
+    settings: Settings,
+    db: Arc<Database>,
+    coordinator: BookCoordinator,
+    lock: Mutex<()>,
+    web_fetcher: Arc<dyn WebFetcher>,
+    converter: Arc<ConverterClient>,
+    summarizer: Option<Summarizer>,
+    cleaner: Option<Arc<dyn Cleaner>>,
+    repairer: Option<Arc<dyn Repairer>>,
+}
+
+impl Pipeline {
+    /// Production pipeline: real fetcher and LLM components from the
+    /// settings. The converter client is injected by the caller (the app
+    /// factory) so tests can run against a fake transport.
+    pub fn new(
+        settings: Settings,
+        db: Arc<Database>,
+        coordinator: BookCoordinator,
+        converter: Arc<ConverterClient>,
+    ) -> Result<Self, PipelineError> {
+        let summarizer = settings
+            .summarization_enabled()
+            .then(|| Summarizer::new(&settings));
+        let cleaner = settings
+            .md_cleanup_enabled()
+            .then(|| Arc::new(MarkdownCleaner::new(&settings)) as Arc<dyn Cleaner>);
+        let repairer = settings
+            .meta_repair_enabled()
+            .then(|| Arc::new(MetadataRepairer::new(&settings)) as Arc<dyn Repairer>);
+        Ok(Self::with_components(
+            settings,
+            db,
+            coordinator,
+            Arc::new(RealFetcher),
+            converter,
+            summarizer,
+            cleaner,
+            repairer,
+        ))
+    }
+
+    /// Pipeline with injectable components (tests pass a [`WebFetcher`] stub
+    /// and a [`ConverterClient`] over a fake transport; `None` LLM components
+    /// disable the corresponding pass).
+    // The argument count is the point: this is the single dependency-injection
+    // seam, one parameter per replaceable component.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_components(
+        settings: Settings,
+        db: Arc<Database>,
+        coordinator: BookCoordinator,
+        web_fetcher: Arc<dyn WebFetcher>,
+        converter: Arc<ConverterClient>,
+        summarizer: Option<Summarizer>,
+        cleaner: Option<Arc<dyn Cleaner>>,
+        repairer: Option<Arc<dyn Repairer>>,
+    ) -> Self {
+        Self {
+            settings,
+            db,
+            coordinator,
+            lock: Mutex::new(()),
+            web_fetcher,
+            converter,
+            summarizer,
+            cleaner,
+            repairer,
+        }
+    }
+
+    // --- read-only state ----------------------------------------------------------
+
+    /// True while any processing job holds the processing lock.
+    pub fn processing(&self) -> bool {
+        self.lock.try_lock().is_err()
+    }
+
+    pub fn last_build(&self) -> Result<Option<BuildRecord>, PipelineError> {
+        Ok(self.db.last_build()?)
+    }
+
+    pub fn status(&self) -> Result<StatusReport, PipelineError> {
+        let last = self.db.last_build()?;
+        let ok = last.as_ref().map(|b| b.status != "error").unwrap_or(true);
+        Ok(StatusReport {
+            ok,
+            processing: self.processing(),
+            paper_count: self.db.list_papers()?.len(),
+            document_count: self.db.count_documents()?,
+            web_count: self.db.count_webs()?,
+            last_build: last,
+            data_dir_bytes: dir_size(&self.settings.data_dir),
+            static_dir_bytes: dir_size(&self.settings.static_dir),
+        })
+    }
+
+    // --- startup ------------------------------------------------------------------
+
+    /// Build the book at startup if it is missing or its theme is stale.
+    ///
+    /// A fresh `/static` volume contains only the source tree, so the reader
+    /// (which serves `static/book` read-only) would have nothing to serve
+    /// until the first upload or sync. Building the default book at startup
+    /// makes it immediately available.
+    ///
+    /// The entrypoint re-syncs `static/theme` from the image on every boot,
+    /// so after an image upgrade that ships a new theme, the already-built
+    /// `static/book` still carries the old `book/theme` until this check
+    /// rebuilds it. Without the theme comparison, the reader would serve the
+    /// stale CSS until the next content build.
+    ///
+    /// Failures are logged and swallowed: the first user action builds the
+    /// book anyway, and a failed build must never prevent the API from coming
+    /// up.
+    pub fn ensure_initial_book(&self) {
+        if self.startup_build_note().is_none() {
+            return;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent job may have finished first.
+        let Some(note) = self.startup_build_note() else {
+            return;
+        };
+        let work = match self.coordinator.stage() {
+            Ok(work) => work,
+            Err(exc) => {
+                tracing::error!(
+                    "Startup site build failed; the book will be built by the \
+                     first upload or web-article publish: {exc}"
+                );
+                return;
+            }
+        };
+        match self.build_and_commit(&work, &note) {
+            Ok(()) => tracing::info!("Startup site build complete ({note})"),
+            Err(exc) => {
+                // build_and_commit already discarded the work dir.
+                tracing::error!(
+                    "Startup site build failed; the book will be built by the \
+                     first upload or web-article publish: {exc}"
+                );
+            }
+        }
+    }
+
+    /// Build note if the startup book needs (re)building, else `None`.
+    ///
+    /// Two staleness checks, both cheap:
+    /// - **Upgrade refresh**: the generated site (including `manage.html`) is
+    ///   rendered by the backend binary, so a book built by an older binary is
+    ///   stale even when its theme matches — e.g. after an image upgrade that
+    ///   changes the generator. The fingerprint recorded at the last successful
+    ///   build detects this; books predating the mechanism (no record) always
+    ///   trigger a refresh, and an un-fingerprintable binary is treated as
+    ///   stale rather than silently trusted.
+    /// - **Theme refresh**: a successful build copies `static/theme` verbatim
+    ///   into `book/theme` (see [`crate::sitegen`]), so comparing the two
+    ///   content fingerprints is an exact test for "the image's theme is newer
+    ///   than the last build". A missing `book/theme` (older build)
+    ///   fingerprints as empty and therefore always triggers a rebuild.
+    fn startup_build_note(&self) -> Option<String> {
+        let book = self.coordinator.static_dir().join("book");
+        if !book.is_dir() {
+            return Some("initial build".to_string());
+        }
+        let upgrade_refresh = match (
+            read_build_fingerprint(&self.settings.data_dir),
+            binary_fingerprint().ok(),
+        ) {
+            (recorded, Some(current)) => recorded.as_deref() != Some(current.as_str()),
+            (_, None) => true,
+        };
+        let theme_refresh = theme_fingerprint(&self.coordinator.static_dir().join("theme"))
+            != theme_fingerprint(&book.join("theme"));
+        match (upgrade_refresh, theme_refresh) {
+            (false, false) => None,
+            (true, false) => Some("initial build (upgrade refresh)".to_string()),
+            (false, true) => Some("initial build (theme refresh)".to_string()),
+            (true, true) => Some("initial build (upgrade + theme refresh)".to_string()),
+        }
+    }
+
+    // --- paper pipeline ----------------------------------------------------------
+
+    /// Process an uploaded PDF and publish it into the book.
+    pub fn process_paper(&self, pdf_bytes: &[u8]) -> Result<PaperOutcome, PipelineError> {
+        if pdf_bytes.is_empty() {
+            return Err(PaperError("empty upload".into()).into());
+        }
+        // 1. Extract (no tree access, outside the lock). Plain text feeds the
+        //    metadata heuristics and the summarizer; structured Markdown is
+        //    what the reader page shows. One open document serves all three
+        //    derivations (the Python original re-opened per call).
+        let doc =
+            PdfDoc::open(pdf_bytes).map_err(|e| PaperError(format!("could not read PDF: {e}")))?;
+        let all_text = doc.extract_text();
+        let mut body_markdown = doc
+            .extract_markdown()
+            .map_err(|e| PaperError(format!("could not read PDF: {e}")))?;
+        let mut meta = doc
+            .extract_metadata()
+            .map_err(|e| PaperError(format!("could not read PDF: {e}")))?;
+
+        // 2. Optional LLM repair of weak metadata (may be slow; still outside
+        //    the lock). Only fields the heuristics left missing or at a junk
+        //    default are asked for, and each reply value is validated, so the
+        //    heuristic values can only ever be improved, never degraded. The
+        //    repaired metadata must feed every later step — in particular the
+        //    DOI dedup, so a recovered DOI can still trigger a 409.
+        if let Some(repairer) = &self.repairer {
+            match repairer.repair(&doc.first_page_text(), &doc.raw_info(), &meta) {
+                Some(repaired) => meta = repaired,
+                None => {
+                    if self.settings.meta_repair_enabled() && !weak_fields(&meta).is_empty() {
+                        tracing::warn!("Paper {} published with unrepaired metadata", meta.title);
+                    }
+                }
+            }
+        }
+
+        // 3. Early DOI dedup (fast fail before slow LLM passes; re-checked
+        //    under `self.lock` before commit so concurrent uploads race-safe).
+        if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
+            return Err(PipelineError::DuplicatePaper(Box::new(existing)));
+        }
+
+        let base_slug = slugify(&meta.title);
+
+        // 4. Optional LLM summary (may be slow; still outside the lock).
+        let mut summary: Option<String> = None;
+        if let Some(summarizer) = &self.summarizer {
+            summary = summarizer.summarize(&meta.title, &all_text);
+            if summary.is_none() && self.settings.summarization_enabled() {
+                tracing::warn!("Paper {base_slug} published without summary");
+            }
+        }
+
+        // 5. Optional LLM cleanup of the extracted Markdown body (may be
+        //    slow; still outside the lock). A failed or suspicious reply
+        //    keeps the raw body, so cleanup can never lose or alter content.
+        if let Some(cleaner) = &self.cleaner {
+            if let Some(cleaned) = cleaner.clean(&body_markdown) {
+                body_markdown = cleaned;
+            } else if self.settings.md_cleanup_enabled() {
+                tracing::warn!("Paper {base_slug} published with raw Markdown");
+            }
+        }
+
+        // 6. Stage -> write markdown -> build -> commit. The DB row is
+        //    inserted before the build (inside the lock) because the SUMMARY
+        //    refresh derives its paper list from the database; without the
+        //    row the new paper would be missing from SUMMARY.md and its page
+        //    would only appear after the *next* build. On failure the row is
+        //    rolled back, so the book and the database stay consistent.
+        let has_summary = summary.is_some();
+        let (slug, paper) = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
+                return Err(PipelineError::DuplicatePaper(Box::new(existing)));
+            }
+            let slug = unique_slug(&self.db, &base_slug)?;
+            let paper = PaperRecord {
+                slug: slug.clone(),
+                title: meta.title.clone(),
+                authors: meta.authors.join(", "),
+                year: meta.year.clone(),
+                venue: meta.venue.clone(),
+                doi: meta.doi.clone(),
+                markdown_path: format!("papers/{slug}.md"),
+                created_at: utc_now_iso(),
+            };
+            self.db.insert_paper(&paper, has_summary)?;
+            // NOTE: stage() sits outside the rollback try (Python parity): a
+            // staging failure leaves the row behind, and later builds skip
+            // the fileless row with a warning.
+            let work = self.coordinator.stage()?;
+            let result = (|| -> Result<(), PipelineError> {
+                let papers_dir = work.join("static").join("src").join("papers");
+                fs::create_dir_all(&papers_dir)?;
+                fs::write(
+                    papers_dir.join(format!("{slug}.md")),
+                    build_paper_markdown(
+                        &meta,
+                        &body_markdown,
+                        summary.as_deref(),
+                        &paper.created_at,
+                    ),
+                )?;
+                self.build_and_commit(&work, &format!("paper {slug}"))
+            })();
+            if let Err(exc) = result {
+                self.coordinator.discard(&work);
+                let _ = self.db.delete_paper(&slug);
+                return Err(exc);
+            }
+            (slug, paper)
+        };
+
+        Ok(PaperOutcome {
+            paper,
+            reader_url: format!("/papers/{slug}.html"),
+            has_summary,
+        })
+    }
+
+    /// Remove a paper from the book and the database. `Ok(false)` when unknown.
+    pub fn delete_paper(&self, slug: &str) -> Result<bool, PipelineError> {
+        let Some((paper, had_summary)) = self.db.get_paper_with_summary(slug)? else {
+            return Ok(false);
+        };
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            let _ = fs::remove_file(
+                work.join("static")
+                    .join("src")
+                    .join("papers")
+                    .join(format!("{slug}.md")),
+            );
+            self.db.delete_paper(slug)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("delete paper {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            // Roll back: re-insert the row (best effort — a failing database
+            // cannot roll itself back).
+            if let Err(rollback) = self.db.insert_paper(&paper, had_summary) {
+                tracing::error!("paper delete rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    /// Rename a paper (title only; the slug and file name stay fixed).
+    ///
+    /// The markdown heading in the staged tree is rewritten and the database
+    /// row updated before the build, so the rebuilt SUMMARY sections already
+    /// carry the new title. Returns `Ok(false)` when the slug is unknown, and
+    /// `Ok(true)` immediately when the title is unchanged (no rebuild needed).
+    /// On failure the old title is restored.
+    pub fn rename_paper(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        let Some((paper, _)) = self.db.get_paper_with_summary(slug)? else {
+            return Ok(false);
+        };
+        if title == paper.title {
+            return Ok(true);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            rewrite_md_heading(
+                &work
+                    .join("static")
+                    .join("src")
+                    .join("papers")
+                    .join(format!("{slug}.md")),
+                title,
+            )?;
+            self.db.rename_paper(slug, title)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("rename paper {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            if let Err(rollback) = self.db.rename_paper(slug, &paper.title) {
+                tracing::error!("paper rename rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    // --- web article pipeline ------------------------------------------------------
+
+    /// Fetch a web article by URL and publish it into the book.
+    ///
+    /// The extracted article body is the content itself, so (unlike papers)
+    /// no LLM summarization or Markdown cleanup is applied. Fetching happens
+    /// outside the lock; only the stage/build/commit section is serialized,
+    /// matching the paper flow.
+    pub fn publish_web_article(&self, url: &str) -> Result<WebOutcome, PipelineError> {
+        if let Some(existing) = self.db.find_web_by_url(url)? {
+            return Err(PipelineError::DuplicateWeb(Box::new(existing)));
+        }
+        // 1. Fetch + convert (network I/O, may take ~30 s; outside the lock).
+        let (article, error) = self.web_fetcher.fetch(url);
+        let Some(article) = article else {
+            let message = if error.is_empty() {
+                "could not fetch article"
+            } else {
+                error.as_str()
+            };
+            return Err(WebError(message.to_string()).into());
+        };
+        if !error.is_empty() {
+            tracing::warn!("Web article {url} fetched with warning: {error}");
+        }
+
+        let base_slug = slugify(&article.title);
+        // 2. Stage -> write markdown -> build -> commit. The DB row is
+        //    inserted before the build (inside the lock) because the SUMMARY
+        //    refresh derives its web list from the database, exactly as for
+        //    papers. On failure the row is rolled back and the work dir
+        //    discarded, so the book and the database stay consistent.
+        let (slug, web) = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check under the lock: the check above runs before the lock,
+            // so a concurrent publish could have committed the same URL in the
+            // meantime (all writes serialize on this lock).
+            if let Some(conflict) = self.db.find_web_by_url(url)? {
+                return Err(PipelineError::DuplicateWeb(Box::new(conflict)));
+            }
+            let slug = unique_web_slug(&self.db, &base_slug)?;
+            let web = WebRecord {
+                slug: slug.clone(),
+                url: article.url.clone(),
+                title: article.title.clone(),
+                markdown_path: format!("web/{slug}.md"),
+                created_at: utc_now_iso(),
+            };
+            self.db.insert_web_article(&web)?;
+            // NOTE: stage() sits outside the rollback try (Python parity).
+            let work = self.coordinator.stage()?;
+            let result = (|| -> Result<(), PipelineError> {
+                let web_dir = work.join("static").join("src").join("web");
+                fs::create_dir_all(&web_dir)?;
+                fs::write(
+                    web_dir.join(format!("{slug}.md")),
+                    build_web_markdown(&web, &article.body_markdown),
+                )?;
+                self.build_and_commit(&work, &format!("web {slug}"))
+            })();
+            if let Err(exc) = result {
+                self.coordinator.discard(&work);
+                let _ = self.db.delete_web(&slug);
+                return Err(exc);
+            }
+            (slug, web)
+        };
+
+        Ok(WebOutcome {
+            web,
+            reader_url: format!("/web/{slug}.html"),
+        })
+    }
+
+    /// Remove a web article from the book and the database. `Ok(false)` when unknown.
+    pub fn delete_web_article(&self, slug: &str) -> Result<bool, PipelineError> {
+        let Some(web) = self.db.get_web(slug)? else {
+            return Ok(false);
+        };
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            let _ = fs::remove_file(
+                work.join("static")
+                    .join("src")
+                    .join("web")
+                    .join(format!("{slug}.md")),
+            );
+            self.db.delete_web(slug)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("delete web {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            if let Err(rollback) = self.db.insert_web_article(&web) {
+                tracing::error!("web delete rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    /// Rename a web article (title only; the slug and file name stay fixed).
+    ///
+    /// Same protocol as [`Pipeline::rename_paper`]: the markdown heading is
+    /// rewritten and the database row updated before the build so the rebuilt
+    /// SUMMARY sections carry the new title. Returns `Ok(false)` when the slug
+    /// is unknown, `Ok(true)` immediately when the title is unchanged.
+    pub fn rename_web_article(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        let Some(web) = self.db.get_web(slug)? else {
+            return Ok(false);
+        };
+        if title == web.title {
+            return Ok(true);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            rewrite_md_heading(
+                &work
+                    .join("static")
+                    .join("src")
+                    .join("web")
+                    .join(format!("{slug}.md")),
+                title,
+            )?;
+            self.db.rename_web(slug, title)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("rename web {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            if let Err(rollback) = self.db.rename_web(slug, &web.title) {
+                tracing::error!("web rename rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    // --- document pipeline ---------------------------------------------------------
+
+    /// Ingest an uploaded document and publish it into the book.
+    ///
+    /// `.md`/`.txt` are stored as-is; the office formats and EPUB are
+    /// converted by the converter sidecar (outside the lock, like paper
+    /// extraction and article fetching). PDFs are not documents — they are
+    /// refused here and belong to [`Pipeline::process_paper`].
+    ///
+    /// Documents have no natural unique key (no DOI/URL), so there is no
+    /// duplicate rejection: a re-upload simply gets the next free slug
+    /// suffix, exactly like papers without a DOI.
+    pub fn process_document(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<DocumentOutcome, PipelineError> {
+        if bytes.is_empty() {
+            return Err(DocumentError::BadUpload("empty upload".into()).into());
+        }
+        let Some(ext) = extension_of(filename) else {
+            return Err(
+                DocumentError::BadUpload(format!("file has no extension: {filename:?}")).into(),
+            );
+        };
+        if !is_document_extension(&ext) {
+            return Err(DocumentError::Unsupported(format!(
+                "unsupported document format .{ext}; allowed: {}",
+                DOCUMENT_EXTENSIONS.join(", ")
+            ))
+            .into());
+        }
+
+        // 1. Obtain the content (outside the lock). Native formats skip the
+        //    converter entirely and are stored as-is; the rest go through
+        //    the sidecar, which enforces its own extension allowlist and
+        //    size cap as a second boundary.
+        let (title, body_markdown) = if is_native(&ext) {
+            // Lossy decode on purpose: the file is user text, and a stray
+            // invalid byte becomes U+FFFD rather than rejecting the upload.
+            (
+                document_title("", filename),
+                String::from_utf8_lossy(bytes).into_owned(),
+            )
+        } else {
+            let conversion = self
+                .converter
+                .convert(filename, bytes)
+                .map_err(DocumentError::from_converter)?;
+            if conversion.markdown.trim().is_empty() {
+                // Zero content is a failed conversion, not a document.
+                return Err(DocumentError::Conversion(
+                    "converter produced no text for this file".into(),
+                )
+                .into());
+            }
+            (
+                document_title(&conversion.title, filename),
+                conversion.markdown,
+            )
+        };
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(DocumentError::BadUpload(
+                "could not derive a title from the upload".into(),
+            )
+            .into());
+        }
+        let base_slug = slugify(title);
+        if base_slug.is_empty() {
+            return Err(
+                DocumentError::BadUpload(format!("title {title:?} yields no usable slug")).into(),
+            );
+        }
+
+        // 2. Stage -> write markdown -> build -> commit. The DB row is
+        //    inserted before the build (inside the lock) because the SUMMARY
+        //    refresh derives its document list from the database, exactly as
+        //    for papers and web articles. On failure the row is rolled back
+        //    and the work dir discarded, so the book and the database stay
+        //    consistent.
+        let (slug, document) = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let slug = unique_document_slug(&self.db, &base_slug)?;
+            let document = DocumentRecord {
+                slug: slug.clone(),
+                title: title.to_string(),
+                format: ext,
+                markdown_path: format!("documents/{slug}.md"),
+                created_at: utc_now_iso(),
+            };
+            self.db.insert_document(&document)?;
+            // NOTE: stage() sits outside the rollback try (Python parity).
+            let work = self.coordinator.stage()?;
+            let result = (|| -> Result<(), PipelineError> {
+                let documents_dir = work.join("static").join("src").join("documents");
+                fs::create_dir_all(&documents_dir)?;
+                fs::write(
+                    documents_dir.join(format!("{slug}.md")),
+                    build_document_markdown(&document, &body_markdown),
+                )?;
+                self.build_and_commit(&work, &format!("document {slug}"))
+            })();
+            if let Err(exc) = result {
+                self.coordinator.discard(&work);
+                let _ = self.db.delete_document(&slug);
+                return Err(exc);
+            }
+            (slug, document)
+        };
+
+        Ok(DocumentOutcome {
+            document,
+            reader_url: format!("/documents/{slug}.html"),
+        })
+    }
+
+    /// Remove a document from the book and the database. `Ok(false)` when
+    /// unknown.
+    pub fn delete_document(&self, slug: &str) -> Result<bool, PipelineError> {
+        let Some(document) = self.db.get_document(slug)? else {
+            return Ok(false);
+        };
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            let _ = fs::remove_file(
+                work.join("static")
+                    .join("src")
+                    .join("documents")
+                    .join(format!("{slug}.md")),
+            );
+            self.db.delete_document(slug)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("delete document {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            // Roll back: re-insert the row (best effort — a failing database
+            // cannot roll itself back).
+            if let Err(rollback) = self.db.insert_document(&document) {
+                tracing::error!("document delete rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    /// Rename a document (title only; the slug and file name stay fixed).
+    ///
+    /// Same protocol as [`Pipeline::rename_paper`]: the markdown heading is
+    /// rewritten and the database row updated before the build so the rebuilt
+    /// SUMMARY sections carry the new title. Returns `Ok(false)` when the
+    /// slug is unknown, `Ok(true)` immediately when the title is unchanged.
+    pub fn rename_document(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        let Some(document) = self.db.get_document(slug)? else {
+            return Ok(false);
+        };
+        if title == document.title {
+            return Ok(true);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        let result = (|| -> Result<(), PipelineError> {
+            rewrite_md_heading(
+                &work
+                    .join("static")
+                    .join("src")
+                    .join("documents")
+                    .join(format!("{slug}.md")),
+                title,
+            )?;
+            self.db.rename_document(slug, title)?; // summary entries are rebuilt from the DB
+            self.build_and_commit(&work, &format!("rename document {slug}"))
+        })();
+        if let Err(exc) = result {
+            self.coordinator.discard(&work);
+            if let Err(rollback) = self.db.rename_document(slug, &document.title) {
+                tracing::error!("document rename rollback failed: {rollback}");
+            }
+            return Err(exc);
+        }
+        Ok(true)
+    }
+
+    // --- internals -----------------------------------------------------------------
+
+    /// Refresh SUMMARY managed sections, run the site generator, swap the book in.
+    ///
+    /// The build is recorded in the database in both the success and error
+    /// cases so the admin UI always knows the last attempt.
+    ///
+    /// The SUMMARY entries are derived from the database, but the Markdown
+    /// content lives in the static tree. When the two are out of sync — e.g.
+    /// the static volume was recreated while the data volume and its rows
+    /// survived — the rows whose files are absent would point SUMMARY at
+    /// missing targets and fail the whole build, leaving the reader with no
+    /// book at all. Such rows are skipped (with a warning) so every build
+    /// reflects only the content that actually exists; the rows themselves
+    /// are kept, so the admin UI can still list and clean them up.
+    fn build_and_commit(&self, work: &Path, note: &str) -> Result<(), PipelineError> {
+        let staged_src = work.join("static").join("src");
+        let mut paper_entries: Vec<(String, String)> = Vec::new();
+        for p in self.db.list_papers()? {
+            if staged_src
+                .join("papers")
+                .join(format!("{}.md", p.slug))
+                .is_file()
+            {
+                paper_entries.push((p.title, format!("papers/{}.md", p.slug)));
+            } else {
+                tracing::warn!(
+                    "skipping paper {} in SUMMARY: markdown missing from the static tree",
+                    p.slug
+                );
+            }
+        }
+        let mut document_entries: Vec<(String, String)> = Vec::new();
+        for d in self.db.list_documents()? {
+            if staged_src
+                .join("documents")
+                .join(format!("{}.md", d.slug))
+                .is_file()
+            {
+                document_entries.push((d.title, format!("documents/{}.md", d.slug)));
+            } else {
+                tracing::warn!(
+                    "skipping document {} in SUMMARY: markdown missing from the static tree",
+                    d.slug
+                );
+            }
+        }
+        let mut web_entries: Vec<(String, String)> = Vec::new();
+        for w in self.db.list_webs()? {
+            if staged_src
+                .join("web")
+                .join(format!("{}.md", w.slug))
+                .is_file()
+            {
+                web_entries.push((w.title, format!("web/{}.md", w.slug)));
+            } else {
+                tracing::warn!(
+                    "skipping web article {} in SUMMARY: markdown missing from the static tree",
+                    w.slug
+                );
+            }
+        }
+        update_summary_md(
+            &staged_src.join("SUMMARY.md"),
+            &paper_entries,
+            &document_entries,
+            &web_entries,
+        )?;
+        let started = utc_now_iso();
+        let outcome = (|| -> Result<(), BuildError> {
+            self.coordinator.build(work)?;
+            self.coordinator.commit(work)
+        })();
+        match outcome {
+            Ok(()) => {
+                self.coordinator.discard(work);
+                self.db
+                    .insert_build("success", &started, &utc_now_iso(), note)?;
+                record_build_fingerprint(&self.settings.data_dir);
+                Ok(())
+            }
+            Err(exc) => {
+                self.coordinator.discard(work);
+                let message = head(&format!("BuildError: {exc}"), 2000).to_string();
+                self.db
+                    .insert_build("error", &started, &utc_now_iso(), &message)?;
+                tracing::error!("site build/commit failed ({note}): {message}");
+                Err(PipelineError::Build(exc))
+            }
+        }
+    }
+}
+
+fn unique_slug(db: &Database, base: &str) -> Result<String, PipelineError> {
+    if db.get_paper(base)?.is_none() {
+        return Ok(base.to_string());
+    }
+    let mut counter = 2;
+    while db.get_paper(&format!("{base}-{counter}"))?.is_some() {
+        counter += 1;
+    }
+    Ok(format!("{base}-{counter}"))
+}
+
+fn unique_web_slug(db: &Database, base: &str) -> Result<String, PipelineError> {
+    if db.get_web(base)?.is_none() {
+        return Ok(base.to_string());
+    }
+    let mut counter = 2;
+    while db.get_web(&format!("{base}-{counter}"))?.is_some() {
+        counter += 1;
+    }
+    Ok(format!("{base}-{counter}"))
+}
+
+fn unique_document_slug(db: &Database, base: &str) -> Result<String, PipelineError> {
+    if db.get_document(base)?.is_none() {
+        return Ok(base.to_string());
+    }
+    let mut counter = 2;
+    while db.get_document(&format!("{base}-{counter}"))?.is_some() {
+        counter += 1;
+    }
+    Ok(format!("{base}-{counter}"))
+}
+
+/// Rewrite the first `# ` heading of a generated Markdown document.
+///
+/// Both document builders emit the title as the first line (`# {title}`).
+/// When the file is absent (see [`Pipeline::build_and_commit`] for the
+/// out-of-sync case) or no longer starts with a level-1 heading, nothing is
+/// written: the build then proceeds with the database title alone.
+fn rewrite_md_heading(md_path: &Path, title: &str) -> std::io::Result<()> {
+    if !md_path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(md_path)?;
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    if lines.is_empty() || !lines[0].starts_with("# ") {
+        return Ok(());
+    }
+    let safe_title = title.replace('<', "&lt;").replace('>', "&gt;");
+    lines[0] = format!("# {safe_title}\n");
+    fs::write(md_path, lines.concat())
+}
+
+/// Recursive size of a directory tree in bytes (missing tree -> 0).
+fn dir_size(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(children) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.filter_map(|entry| entry.ok()) {
+            let path = child.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(meta) = child.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Content fingerprint of a theme tree: relative path -> sha256 hex.
+///
+/// Missing directory -> empty fingerprint (an older build without `book/theme`
+/// therefore always triggers the startup refresh). Unreadable files are
+/// skipped.
+fn theme_fingerprint(theme_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut fingerprint = std::collections::BTreeMap::new();
+    if !theme_dir.is_dir() {
+        return fingerprint;
+    }
+    let mut stack = vec![theme_dir.to_path_buf()];
+    let mut files: Vec<PathBuf> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(children) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in children.filter_map(|entry| entry.ok()) {
+            let path = child.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    for path in files {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let digest = Sha256::digest(&bytes);
+        let relative = path
+            .strip_prefix(theme_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        fingerprint.insert(
+            relative,
+            digest.iter().map(|b| format!("{b:02x}")).collect(),
+        );
+    }
+    fingerprint
+}
+
+/// Content fingerprint of the running backend binary: sha256 hex of its bytes.
+///
+/// The backend renders the whole generated site (including `manage.html`), so
+/// an image upgrade that changes the generator invalidates every book built by
+/// the previous binary. [`read_build_fingerprint`] compares the record of the
+/// last successful build against this at startup.
+fn binary_fingerprint() -> std::io::Result<String> {
+    let bytes = fs::read(std::env::current_exe()?)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Path of the recorded build fingerprint: `<data_dir>/build-fingerprint`.
+fn build_fingerprint_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("build-fingerprint")
+}
+
+/// The fingerprint recorded at the last successful build, if any.
+fn read_build_fingerprint(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(build_fingerprint_path(data_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Record the current binary's fingerprint after a successful build.
+///
+/// Only successful builds record: a failed build would otherwise make the
+/// startup check believe the stale book is current and never refresh it.
+/// Recording failures are logged, never fatal — the next startup would simply
+/// rebuild once more.
+fn record_build_fingerprint(data_dir: &Path) {
+    match binary_fingerprint() {
+        Ok(fingerprint) => {
+            if let Err(exc) = fs::write(build_fingerprint_path(data_dir), &fingerprint) {
+                tracing::warn!("could not record the build fingerprint: {exc}");
+            }
+        }
+        Err(exc) => {
+            tracing::warn!("could not fingerprint the backend binary: {exc}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_size_sums_files_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"12345").unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/b.txt"), b"678").unwrap();
+        assert_eq!(dir_size(dir.path()), 8);
+        assert_eq!(dir_size(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn rewrite_heading_only_touches_level_one_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+
+        // Missing file: nothing happens, no error.
+        rewrite_md_heading(&path, "New").unwrap();
+        assert!(!path.exists());
+
+        // Level-1 first line: rewritten, rest preserved.
+        fs::write(&path, "# Old\n\nbody line\n").unwrap();
+        rewrite_md_heading(&path, "New").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# New\n\nbody line\n");
+
+        // Non-heading first line: untouched.
+        fs::write(&path, "plain first line\n# Old\n").unwrap();
+        rewrite_md_heading(&path, "New").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "plain first line\n# Old\n"
+        );
+    }
+
+    #[test]
+    fn theme_fingerprint_detects_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("fonts")).unwrap();
+        fs::write(dir.path().join("style.css"), b"body{}").unwrap();
+        fs::write(dir.path().join("fonts/a.woff2"), b"aaaa").unwrap();
+
+        let before = theme_fingerprint(dir.path());
+        assert_eq!(before.len(), 2);
+        assert!(before.contains_key("style.css"));
+        assert!(before.contains_key("fonts/a.woff2"));
+
+        // Identical tree fingerprints equal.
+        let other = tempfile::tempdir().unwrap();
+        fs::create_dir_all(other.path().join("fonts")).unwrap();
+        fs::write(other.path().join("style.css"), b"body{}").unwrap();
+        fs::write(other.path().join("fonts/a.woff2"), b"aaaa").unwrap();
+        assert_eq!(before, theme_fingerprint(other.path()));
+
+        // A changed file changes the fingerprint.
+        fs::write(dir.path().join("style.css"), b"body{color:red}").unwrap();
+        assert_ne!(before, theme_fingerprint(dir.path()));
+
+        // Missing directory fingerprints empty.
+        assert!(theme_fingerprint(&dir.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn binary_fingerprint_is_a_stable_hex_digest() {
+        let first = binary_fingerprint().unwrap();
+        let second = binary_fingerprint().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn build_fingerprint_round_trips_through_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_build_fingerprint(dir.path()), None);
+        record_build_fingerprint(dir.path());
+        assert_eq!(
+            read_build_fingerprint(dir.path()).as_deref(),
+            Some(binary_fingerprint().unwrap().as_str())
+        );
+    }
+}

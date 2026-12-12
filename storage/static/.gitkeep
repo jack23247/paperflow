@@ -1,0 +1,4 @@
+# Keep this directory in the repo: it is bind-mounted into the backend
+# container as /static (read-write) and into the reader as /static (read-
+# only). Seeded from the image on first boot; back up this directory to
+# preserve the deployed site.

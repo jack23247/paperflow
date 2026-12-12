@@ -1,0 +1,1211 @@
+//! axum HTTP layer: the REST contract for the admin UI and programmatic use
+//! (port of `backend/api.py`).
+//!
+//! Required endpoints:
+//!
+//! * ``POST /api/papers/upload`` — process a new paper PDF
+//!   (409 on duplicate DOI, 400 on unreadable PDF, 413 on size overflow).
+//! * ``GET /api/system/status`` — pipeline health, storage usage, build status.
+//!
+//! Small additional endpoints the Web UI needs (library inspector, content
+//! deletion, web-article ingestion):
+//!
+//! * ``GET /api/papers`` / ``GET /api/papers/{slug}`` / ``DELETE /api/papers/{slug}``
+//! * ``GET /api/web`` / ``POST /api/web`` / ``GET /api/web/{slug}`` /
+//!   ``DELETE /api/web/{slug}`` — ingest web articles by URL (409 on duplicate URL)
+//! * ``POST /api/papers/{slug}/rename`` / ``POST /api/web/{slug}/rename`` — rename
+//!   an item's title (404 unknown slug, 400 empty title); accept JSON or a form
+//!   ``title`` field, since the zero-JS management page posts plain forms.
+//!   Browsers (``Accept`` contains ``text/html``) get a 303 back to the
+//!   management page; JSON clients get the renamed record.
+//! * ``POST /api/papers/{slug}/delete`` / ``POST /api/web/{slug}/delete`` — form
+//!   friendly deletion for the zero-JS management page (HTML forms cannot send
+//!   ``DELETE``); browsers get a 303 back to the management page, other clients
+//!   ``{"slug": ..., "deleted": true}``, 404 unknown slug. JSON clients keep
+//!   using ``DELETE``.
+//! * Form-based uploads and web ingestion (``POST /api/papers/upload`` and
+//!   ``POST /api/web`` from the management page) also answer the browser with a
+//!   303; JSON clients keep the 201 JSON contract on both.
+//! * ``GET /health`` — liveness probe (200 JSON, no database access)
+//!
+//! The 303 target is an absolute ``{reader_url}/manage.html`` URL (``READER_URL``
+//! in the environment): the management page is served by the reader, a
+//! different origin from the API, so a relative ``Location`` would 404 in the
+//! browser.
+//!
+//! Bodies are parsed manually (no framework validation layer) so every status
+//! code and ``detail`` string matches the Python contract byte for byte; JSON
+//! responses use typed structs so key order matches the pydantic models.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use paperflow_core::config::Settings;
+use paperflow_core::db::Database;
+use paperflow_core::models::{BuildRecord, DocumentRecord, PaperRecord, WebRecord};
+use serde::Serialize;
+
+use crate::converter::ConverterClient;
+use crate::orchestrator::{DocumentError, Pipeline, PipelineError, WebFetcher};
+use crate::site_coord::{BookCoordinator, BuildError};
+
+// --- Request/response models ---------------------------------------------------
+//
+// Field order mirrors the pydantic models exactly (JSON key stability).
+
+#[derive(Serialize)]
+struct PaperResponse {
+    slug: String,
+    title: String,
+    authors: String,
+    year: String,
+    venue: String,
+    doi: String,
+    markdown_path: String,
+    created_at: String,
+    has_summary: bool,
+    reader_url: String,
+}
+
+#[derive(Serialize)]
+struct WebResponse {
+    slug: String,
+    url: String,
+    title: String,
+    markdown_path: String,
+    created_at: String,
+    reader_url: String,
+}
+
+#[derive(Serialize)]
+struct DocumentResponse {
+    slug: String,
+    title: String,
+    /// Source file format without the dot, e.g. `docx` or `md`.
+    format: String,
+    markdown_path: String,
+    created_at: String,
+    reader_url: String,
+}
+
+#[derive(Serialize)]
+struct BuildResponse {
+    id: i64,
+    status: String,
+    started_at: String,
+    finished_at: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    ok: bool,
+    processing: bool,
+    paper_count: usize,
+    document_count: i64,
+    web_count: i64,
+    last_build: Option<BuildResponse>,
+    data_dir_bytes: u64,
+    static_dir_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct DetailResponse {
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct DuplicatePaperResponse {
+    detail: String,
+    existing: PaperResponse,
+}
+
+#[derive(Serialize)]
+struct DuplicateWebResponse {
+    detail: String,
+    existing: WebResponse,
+}
+
+#[derive(Serialize)]
+struct DeleteResponse {
+    slug: String,
+    deleted: bool,
+}
+
+fn paper_response(paper: &PaperRecord, has_summary: bool) -> PaperResponse {
+    PaperResponse {
+        slug: paper.slug.clone(),
+        title: paper.title.clone(),
+        authors: paper.authors.clone(),
+        year: paper.year.clone(),
+        venue: paper.venue.clone(),
+        doi: paper.doi.clone(),
+        markdown_path: paper.markdown_path.clone(),
+        created_at: paper.created_at.clone(),
+        has_summary,
+        reader_url: format!("/papers/{}.html", paper.slug),
+    }
+}
+
+fn web_response(web: &WebRecord) -> WebResponse {
+    WebResponse {
+        slug: web.slug.clone(),
+        url: web.url.clone(),
+        title: web.title.clone(),
+        markdown_path: web.markdown_path.clone(),
+        created_at: web.created_at.clone(),
+        reader_url: format!("/web/{}.html", web.slug),
+    }
+}
+
+fn document_response(document: &DocumentRecord) -> DocumentResponse {
+    DocumentResponse {
+        slug: document.slug.clone(),
+        title: document.title.clone(),
+        format: document.format.clone(),
+        markdown_path: document.markdown_path.clone(),
+        created_at: document.created_at.clone(),
+        reader_url: format!("/documents/{}.html", document.slug),
+    }
+}
+
+fn build_response(build: &BuildRecord) -> BuildResponse {
+    BuildResponse {
+        id: build.id,
+        status: build.status.clone(),
+        started_at: build.started_at.clone(),
+        finished_at: build.finished_at.clone(),
+        message: build.message.clone(),
+    }
+}
+
+// --- Response helpers -----------------------------------------------------------
+
+fn json(status: StatusCode, value: impl Serialize) -> Response {
+    (status, axum::Json(value)).into_response()
+}
+
+fn detail(status: StatusCode, message: &str) -> Response {
+    json(
+        status,
+        DetailResponse {
+            detail: message.to_string(),
+        },
+    )
+}
+
+/// 500 for unhandled internal errors, matching FastAPI's default body.
+fn internal_error() -> Response {
+    detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+}
+
+/// True when the caller is a browser expecting an HTML page.
+///
+/// Browsers send ``text/html`` in ``Accept`` on form submissions, while
+/// programmatic clients (curl, the bot) send ``*/*`` or a JSON media type.
+/// This is the discriminator that lets form-driven endpoints answer a browser
+/// with a 303 to the management page while keeping the JSON contract for
+/// programmatic clients.
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|accept| accept.contains("text/html"))
+        .unwrap_or(false)
+}
+
+/// 303 back to the zero-JS management page.
+///
+/// The Location must be an absolute ``{reader_url}/manage.html`` URL: the
+/// page is served by the reader, a different origin from the API, so a
+/// relative path would 404 in the browser.
+fn manage_redirect(settings: &Settings) -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [(
+            axum::http::header::LOCATION,
+            format!("{}/manage.html", settings.reader_url),
+        )],
+    )
+        .into_response()
+}
+
+// --- Request body parsing -------------------------------------------------------
+
+/// Read a ``title`` field from a JSON or form-encoded request body.
+///
+/// The zero-JS management page can only submit plain HTML forms (browsers
+/// send ``application/x-www-form-urlencoded`` and no custom headers), while
+/// REST clients keep using JSON; both encodings are accepted.
+///
+/// ``Err(response)`` carries the documented 400 (or 500 for a JSON body that
+/// is valid but not an object, which the Python original also 500s on).
+fn title_from_request(content_type: &str, body: &[u8]) -> Result<String, Response> {
+    if content_type.contains("json") {
+        let payload: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            detail(
+                StatusCode::BAD_REQUEST,
+                "expected a form field or a JSON object with 'title'",
+            )
+        })?;
+        let value = match &payload {
+            serde_json::Value::Object(map) => map.get("title"),
+            // Python: `payload.get` on a non-dict raises AttributeError -> 500.
+            _ => return Err(internal_error()),
+        };
+        let Some(value) = value else {
+            return Ok(String::new());
+        };
+        match value {
+            serde_json::Value::String(text) => Ok(text.trim().to_string()),
+            serde_json::Value::Null => Ok(String::new()),
+            _ => Err(detail(StatusCode::BAD_REQUEST, "title must be a string")),
+        }
+    } else {
+        // Form path: FormData values are always strings; a missing field (or
+        // an unparseable body) yields the empty title -> "must not be empty".
+        let pairs = crate::web_fetch::parse_urlencoded_form(body);
+        let value = pairs
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "title")
+            .map(|(_, value)| value.clone());
+        Ok(value.map(|v| v.trim().to_string()).unwrap_or_default())
+    }
+}
+
+/// Validate an article URL the way the pydantic ``WebRequest`` model does:
+/// non-empty, absolute http(s) URL with a network location.
+fn validate_article_url(value: &str) -> Result<String, ()> {
+    // Field(min_length=1).
+    if value.is_empty() {
+        return Err(());
+    }
+    let parsed = reqwest::Url::parse(value).map_err(|_| ())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(());
+    }
+    if parsed.host().is_none() {
+        return Err(());
+    }
+    Ok(value.to_string())
+}
+
+/// Read the article URL from a JSON or form-encoded request body.
+///
+/// The zero-JS management page submits a plain form with a ``url`` field;
+/// REST clients keep sending JSON. Both encodings go through the same
+/// validator, so a non-http(s) URL still fails with 422.
+fn url_from_request(content_type: &str, body: &[u8]) -> Result<String, Response> {
+    if content_type.contains("json") {
+        let payload: serde_json::Value = serde_json::from_slice(body)
+            .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "malformed JSON body"))?;
+        let value = match &payload {
+            serde_json::Value::Object(map) => map.get("url"),
+            _ => None,
+        };
+        let text = match value {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            _ => {
+                return Err(detail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "url must be an absolute http(s) URL",
+                ))
+            }
+        };
+        validate_article_url(&text).map_err(|_| {
+            detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "url must be an absolute http(s) URL",
+            )
+        })
+    } else {
+        let pairs = crate::web_fetch::parse_urlencoded_form(body);
+        let value = pairs
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "url")
+            .map(|(_, value)| value.clone());
+        let Some(text) = value.filter(|v| !v.is_empty()) else {
+            return Err(detail(
+                StatusCode::BAD_REQUEST,
+                "expected a form field or a JSON object with 'url'",
+            ));
+        };
+        validate_article_url(&text).map_err(|_| {
+            detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "url must be an absolute http(s) URL",
+            )
+        })
+    }
+}
+
+// --- multipart parsing ----------------------------------------------------------
+
+/// Extract the boundary parameter from a ``multipart/form-data`` content type.
+fn boundary_from_content_type(content_type: &str) -> Option<String> {
+    for parameter in content_type.split(';').skip(1) {
+        let Some((name, value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("boundary") {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (0..=(haystack.len() - needle.len()))
+        .find(|&start| &haystack[start..start + needle.len()] == needle)
+}
+
+/// One parsed multipart part: header block + content bytes.
+struct MultipartPart {
+    headers: Vec<(String, String)>,
+    data: Vec<u8>,
+}
+
+fn header_value<'a>(part: &'a MultipartPart, name: &str) -> Option<&'a str> {
+    part.headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Parse a ``multipart/form-data`` body into its parts.
+///
+/// Hand-rolled (instead of the axum extractor) so every failure surfaces as
+/// the documented 422 and the whole body is read before the size check,
+/// exactly like the Python original. Returns ``None`` when the body is not
+/// well-formed multipart.
+fn parse_multipart(content_type: &str, body: &[u8]) -> Option<Vec<MultipartPart>> {
+    let boundary = boundary_from_content_type(content_type)?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut rest = body;
+    loop {
+        // Locate the next boundary delimiter.
+        let start = find_subslice(rest, &delim)?;
+        let mut after = &rest[start + delim.len()..];
+        // A closing delimiter ("--boundary--") ends the body.
+        if after.starts_with(b"--") {
+            return Some(parts);
+        }
+        // Skip the CRLF after the boundary.
+        if after.starts_with(b"\r\n") {
+            after = &after[2..];
+        } else if after.is_empty() {
+            return None;
+        }
+        // The part runs until the next boundary delimiter.
+        let end = find_subslice(after, &delim)?;
+        let mut part = &after[..end];
+        // Strip the CRLF that precedes the delimiter.
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        }
+        // Split headers from content at the first blank line (skip the whole
+        // CRLF CRLF separator).
+        let split = find_subslice(part, b"\r\n\r\n")
+            .map(|idx| idx + 4)
+            .unwrap_or(0);
+        let header_block = &part[..split];
+        let data = part[split.min(part.len())..].to_vec();
+        let headers: Vec<(String, String)> = header_block
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| {
+                let (name, value) = split_line_name_value(line)?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect();
+        parts.push(MultipartPart { headers, data });
+        rest = &after[end..];
+    }
+}
+
+fn split_line_name_value(line: &[u8]) -> Option<(&str, &str)> {
+    let text = std::str::from_utf8(line).ok()?;
+    let (name, value) = text.split_once(':')?;
+    Some((name.trim(), value.trim()))
+}
+
+/// Extract the ``file`` upload (content bytes) from a multipart body.
+///
+/// ``None`` when the body is not multipart or carries no ``file`` field —
+/// the caller answers 422, like FastAPI's missing-``UploadFile`` contract.
+fn multipart_upload(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    multipart_upload_named(content_type, body).map(|(_, data)| data)
+}
+
+/// Like [`multipart_upload`], but also returns the uploaded file name from
+/// the part's ``Content-Disposition``. Documents need it for the extension
+/// (routing and the format allowlist); the name is never used as a path.
+fn multipart_upload_named(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let parts = parse_multipart(content_type, body)?;
+    for part in &parts {
+        let Some(disposition) = header_value(part, "content-disposition") else {
+            continue;
+        };
+        let mut name: Option<String> = None;
+        let mut file_name = String::new();
+        for parameter in disposition.split(';').skip(1) {
+            let parameter = parameter.trim();
+            if let Some(value) = parameter.strip_prefix("name=") {
+                name = Some(value.trim_matches('"').to_string());
+            } else if let Some(value) = parameter.strip_prefix("filename=") {
+                file_name = value.trim_matches('"').to_string();
+            }
+        }
+        if name.as_deref() == Some("file") {
+            return Some((file_name, part.data.clone()));
+        }
+    }
+    None
+}
+
+// --- Application state ----------------------------------------------------------
+
+#[derive(Clone)]
+struct AppState {
+    settings: Settings,
+    db: Arc<Database>,
+    pipeline: Arc<Pipeline>,
+}
+
+/// The built application: router plus the handles the startup sequence and
+/// the tests need (mirrors FastAPI's ``app.state``).
+pub struct Api {
+    pub router: Router,
+    pub pipeline: Arc<Pipeline>,
+    pub db: Arc<Database>,
+    pub settings: Settings,
+}
+
+/// Build the application around a fresh Pipeline.
+///
+/// ``web_fetcher`` and ``converter`` exist for tests; production code passes
+/// ``None`` for both and gets the real HTTP fetcher and a real converter
+/// client (over ``Settings.converter_url``). The caller runs
+/// [`Pipeline::ensure_initial_book`] once at startup (the FastAPI lifespan
+/// hook equivalent) before serving.
+pub fn create_app(
+    settings: Settings,
+    web_fetcher: Option<Arc<dyn WebFetcher>>,
+    converter: Option<Arc<ConverterClient>>,
+) -> Result<Api, StartupError> {
+    std::fs::create_dir_all(&settings.data_dir)?;
+    let db = Arc::new(Database::open(&settings.data_dir.join("paperflow.db"))?);
+    // BookCoordinator::new also wipes stale work dirs (spec: restart drops work).
+    let coordinator = BookCoordinator::new(&settings)?;
+    let converter = converter.unwrap_or_else(|| Arc::new(ConverterClient::new(&settings)));
+    let pipeline = match web_fetcher {
+        Some(fetcher) => Arc::new(Pipeline::with_components(
+            settings.clone(),
+            Arc::clone(&db),
+            coordinator,
+            fetcher,
+            converter,
+            None,
+            None,
+            None,
+        )),
+        None => Arc::new(Pipeline::new(
+            settings.clone(),
+            Arc::clone(&db),
+            coordinator,
+            converter,
+        )?),
+    };
+    let state = AppState {
+        settings: settings.clone(),
+        db: Arc::clone(&db),
+        pipeline: Arc::clone(&pipeline),
+    };
+
+    // No body limit anywhere: every endpoint reads the whole body first and
+    // applies its own documented size contract (upload: 413 over the limit).
+    let router = Router::new()
+        .route("/api/papers", get(list_papers))
+        .route("/api/papers/upload", post(upload_paper))
+        .route("/api/papers/{slug}", get(get_paper).delete(delete_paper))
+        .route("/api/papers/{slug}/rename", post(rename_paper))
+        .route("/api/papers/{slug}/delete", post(form_delete_paper))
+        .route("/api/documents", get(list_documents))
+        .route("/api/documents/upload", post(upload_document))
+        .route(
+            "/api/documents/{slug}",
+            get(get_document).delete(delete_document),
+        )
+        .route("/api/documents/{slug}/rename", post(rename_document))
+        .route("/api/documents/{slug}/delete", post(form_delete_document))
+        .route("/api/web", get(list_web).post(publish_web))
+        .route("/api/web/{slug}", get(get_web).delete(delete_web))
+        .route("/api/web/{slug}/rename", post(rename_web))
+        .route("/api/web/{slug}/delete", post(form_delete_web))
+        .route("/health", get(health))
+        .route("/api/system/status", get(system_status))
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state);
+
+    Ok(Api {
+        router,
+        pipeline,
+        db,
+        settings,
+    })
+}
+
+/// Startup failures of [`create_app`] (unreadable data dir/database, work dir).
+#[derive(Debug, thiserror::Error)]
+pub enum StartupError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Db(#[from] paperflow_core::db::DbError),
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Pipeline(#[from] PipelineError),
+}
+
+// --- Handlers -------------------------------------------------------------------
+
+async fn list_papers(State(state): State<AppState>) -> Response {
+    let db = state.db;
+    let rows = tokio::task::spawn_blocking(move || db.list_papers_with_summary()).await;
+    match rows {
+        Ok(Ok(rows)) => json(
+            StatusCode::OK,
+            rows.iter()
+                .map(|(paper, has_summary)| paper_response(paper, *has_summary))
+                .collect::<Vec<_>>(),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn get_paper(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_paper_with_summary(&slug_clone)).await;
+    match row {
+        Ok(Ok(Some((paper, has_summary)))) => {
+            json(StatusCode::OK, paper_response(&paper, has_summary))
+        }
+        Ok(Ok(None)) => detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}")),
+        _ => internal_error(),
+    }
+}
+
+async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let Some(data) = multipart_upload(&content_type, &body) else {
+        // FastAPI's missing-UploadFile contract.
+        return detail(StatusCode::UNPROCESSABLE_ENTITY, "a file field is required");
+    };
+    let max_bytes = state.settings.max_upload_mb.saturating_mul(1024 * 1024) as usize;
+    if data.len() > max_bytes {
+        return detail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("upload exceeds {} MB limit", state.settings.max_upload_mb),
+        );
+    }
+
+    let pipeline = state.pipeline;
+    let outcome = tokio::task::spawn_blocking(move || pipeline.process_paper(&data)).await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return internal_error(),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(
+                StatusCode::CREATED,
+                paper_response(&outcome.paper, outcome.has_summary),
+            )
+        }
+        Err(PipelineError::DuplicatePaper(existing)) => json(
+            StatusCode::CONFLICT,
+            DuplicatePaperResponse {
+                detail: format!(
+                    "paper with DOI {} is already stored",
+                    if existing.doi.is_empty() {
+                        existing.slug.as_str()
+                    } else {
+                        existing.doi.as_str()
+                    }
+                ),
+                existing: paper_response(&existing, false),
+            },
+        ),
+        Err(PipelineError::Paper(exc)) => detail(StatusCode::BAD_REQUEST, &exc.to_string()),
+        Err(PipelineError::Build(exc)) => detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("site build failed, paper not published: {exc}"),
+        ),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn delete_paper(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result = tokio::task::spawn_blocking(move || pipeline.delete_paper(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}")),
+        _ => internal_error(),
+    }
+}
+
+async fn rename_paper(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let title = match title_from_request(&content_type, &body) {
+        Ok(title) => title,
+        Err(response) => return response,
+    };
+    if title.is_empty() {
+        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+    }
+    let pipeline = state.pipeline;
+    let (slug_clone, title_clone) = (slug.clone(), title.clone());
+    let result =
+        tokio::task::spawn_blocking(move || pipeline.rename_paper(&slug_clone, &title_clone)).await;
+    let renamed = match result {
+        Ok(Ok(renamed)) => renamed,
+        Ok(Err(PipelineError::Build(exc))) => {
+            return detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("site build failed, title not changed: {exc}"),
+            )
+        }
+        _ => return internal_error(),
+    };
+    if !renamed {
+        return detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}"));
+    }
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_paper_with_summary(&slug_clone)).await;
+    let Ok(Ok(Some((paper, has_summary)))) = row else {
+        return detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}"));
+    };
+    if wants_html(&headers) {
+        return manage_redirect(&state.settings);
+    }
+    json(StatusCode::OK, paper_response(&paper, has_summary))
+}
+
+async fn form_delete_paper(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result = tokio::task::spawn_blocking(move || pipeline.delete_paper(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(
+                StatusCode::OK,
+                DeleteResponse {
+                    slug,
+                    deleted: true,
+                },
+            )
+        }
+        Ok(Ok(false)) => detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}")),
+        _ => internal_error(),
+    }
+}
+
+// --- Document handlers ----------------------------------------------------------------
+
+async fn list_documents(State(state): State<AppState>) -> Response {
+    let db = state.db;
+    let rows = tokio::task::spawn_blocking(move || db.list_documents()).await;
+    match rows {
+        Ok(Ok(rows)) => json(
+            StatusCode::OK,
+            rows.iter().map(document_response).collect::<Vec<_>>(),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn upload_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let Some((filename, data)) = multipart_upload_named(&content_type, &body) else {
+        // FastAPI's missing-UploadFile contract.
+        return detail(StatusCode::UNPROCESSABLE_ENTITY, "a file field is required");
+    };
+    let max_bytes = state.settings.max_upload_mb.saturating_mul(1024 * 1024) as usize;
+    if data.len() > max_bytes {
+        return detail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("upload exceeds {} MB limit", state.settings.max_upload_mb),
+        );
+    }
+
+    let pipeline = state.pipeline;
+    let outcome =
+        tokio::task::spawn_blocking(move || pipeline.process_document(&filename, &data)).await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return internal_error(),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(StatusCode::CREATED, document_response(&outcome.document))
+        }
+        // The pipeline's document errors carry their HTTP semantics
+        // (DocumentError): bad upload 400, unsupported format 415, size
+        // limit 413, failed conversion 422, sidecar problems 502.
+        Err(PipelineError::Document(err)) => match err {
+            DocumentError::BadUpload(message) => detail(StatusCode::BAD_REQUEST, &message),
+            DocumentError::Unsupported(message) => {
+                detail(StatusCode::UNSUPPORTED_MEDIA_TYPE, &message)
+            }
+            DocumentError::TooLarge(message) => detail(StatusCode::PAYLOAD_TOO_LARGE, &message),
+            DocumentError::Conversion(message) => {
+                detail(StatusCode::UNPROCESSABLE_ENTITY, &message)
+            }
+            DocumentError::ConverterUnavailable(message) => {
+                detail(StatusCode::BAD_GATEWAY, &message)
+            }
+        },
+        Err(PipelineError::Build(exc)) => detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("site build failed, document not published: {exc}"),
+        ),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn get_document(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_document(&slug_clone)).await;
+    match row {
+        Ok(Ok(Some(document))) => json(StatusCode::OK, document_response(&document)),
+        Ok(Ok(None)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("document not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn delete_document(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result = tokio::task::spawn_blocking(move || pipeline.delete_document(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("document not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn rename_document(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let title = match title_from_request(&content_type, &body) {
+        Ok(title) => title,
+        Err(response) => return response,
+    };
+    if title.is_empty() {
+        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+    }
+    let pipeline = state.pipeline;
+    let (slug_clone, title_clone) = (slug.clone(), title.clone());
+    let result =
+        tokio::task::spawn_blocking(move || pipeline.rename_document(&slug_clone, &title_clone))
+            .await;
+    let renamed = match result {
+        Ok(Ok(renamed)) => renamed,
+        Ok(Err(PipelineError::Build(exc))) => {
+            return detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("site build failed, title not changed: {exc}"),
+            )
+        }
+        _ => return internal_error(),
+    };
+    if !renamed {
+        return detail(
+            StatusCode::NOT_FOUND,
+            &format!("document not found: {slug}"),
+        );
+    }
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_document(&slug_clone)).await;
+    let Ok(Ok(Some(document))) = row else {
+        return detail(
+            StatusCode::NOT_FOUND,
+            &format!("document not found: {slug}"),
+        );
+    };
+    if wants_html(&headers) {
+        return manage_redirect(&state.settings);
+    }
+    json(StatusCode::OK, document_response(&document))
+}
+
+async fn form_delete_document(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result = tokio::task::spawn_blocking(move || pipeline.delete_document(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(
+                StatusCode::OK,
+                DeleteResponse {
+                    slug,
+                    deleted: true,
+                },
+            )
+        }
+        Ok(Ok(false)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("document not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn list_web(State(state): State<AppState>) -> Response {
+    let db = state.db;
+    let rows = tokio::task::spawn_blocking(move || db.list_webs()).await;
+    match rows {
+        Ok(Ok(rows)) => json(
+            StatusCode::OK,
+            rows.iter().map(web_response).collect::<Vec<_>>(),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn get_web(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_web(&slug_clone)).await;
+    match row {
+        Ok(Ok(Some(web))) => json(StatusCode::OK, web_response(&web)),
+        Ok(Ok(None)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("web article not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let url = match url_from_request(&content_type, &body) {
+        Ok(url) => url,
+        Err(response) => return response,
+    };
+    let pipeline = state.pipeline;
+    let outcome = tokio::task::spawn_blocking(move || pipeline.publish_web_article(&url)).await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return internal_error(),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(StatusCode::CREATED, web_response(&outcome.web))
+        }
+        Err(PipelineError::DuplicateWeb(existing)) => json(
+            StatusCode::CONFLICT,
+            DuplicateWebResponse {
+                detail: format!("article from {} is already stored", existing.url),
+                existing: web_response(&existing),
+            },
+        ),
+        Err(PipelineError::Web(exc)) => detail(StatusCode::BAD_REQUEST, &exc.to_string()),
+        Err(PipelineError::Build(exc)) => detail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("site build failed, article not published: {exc}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn delete_web(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result =
+        tokio::task::spawn_blocking(move || pipeline.delete_web_article(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("web article not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn rename_web(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let title = match title_from_request(&content_type, &body) {
+        Ok(title) => title,
+        Err(response) => return response,
+    };
+    if title.is_empty() {
+        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+    }
+    let pipeline = state.pipeline;
+    let (slug_clone, title_clone) = (slug.clone(), title.clone());
+    let result =
+        tokio::task::spawn_blocking(move || pipeline.rename_web_article(&slug_clone, &title_clone))
+            .await;
+    let renamed = match result {
+        Ok(Ok(renamed)) => renamed,
+        Ok(Err(PipelineError::Build(exc))) => {
+            return detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("site build failed, title not changed: {exc}"),
+            )
+        }
+        _ => return internal_error(),
+    };
+    if !renamed {
+        return detail(
+            StatusCode::NOT_FOUND,
+            &format!("web article not found: {slug}"),
+        );
+    }
+    let db = state.db;
+    let slug_clone = slug.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_web(&slug_clone)).await;
+    let Ok(Ok(Some(web))) = row else {
+        return detail(
+            StatusCode::NOT_FOUND,
+            &format!("web article not found: {slug}"),
+        );
+    };
+    if wants_html(&headers) {
+        return manage_redirect(&state.settings);
+    }
+    json(StatusCode::OK, web_response(&web))
+}
+
+async fn form_delete_web(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let pipeline = state.pipeline;
+    let slug_clone = slug.clone();
+    let result =
+        tokio::task::spawn_blocking(move || pipeline.delete_web_article(&slug_clone)).await;
+    match result {
+        Ok(Ok(true)) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(
+                StatusCode::OK,
+                DeleteResponse {
+                    slug,
+                    deleted: true,
+                },
+            )
+        }
+        Ok(Ok(false)) => detail(
+            StatusCode::NOT_FOUND,
+            &format!("web article not found: {slug}"),
+        ),
+        _ => internal_error(),
+    }
+}
+
+async fn health() -> Response {
+    json(StatusCode::OK, serde_json::json!({"status": "ok"}))
+}
+
+async fn system_status(State(state): State<AppState>) -> Response {
+    let pipeline = state.pipeline;
+    let report = tokio::task::spawn_blocking(move || pipeline.status()).await;
+    let Ok(Ok(report)) = report else {
+        return internal_error();
+    };
+    json(
+        StatusCode::OK,
+        StatusResponse {
+            ok: report.ok,
+            processing: report.processing,
+            paper_count: report.paper_count,
+            document_count: report.document_count,
+            web_count: report.web_count,
+            last_build: report.last_build.as_ref().map(build_response),
+            data_dir_bytes: report.data_dir_bytes,
+            static_dir_bytes: report.static_dir_bytes,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_extraction() {
+        assert_eq!(
+            boundary_from_content_type("multipart/form-data; boundary=abc123"),
+            Some("abc123".to_string())
+        );
+        assert_eq!(
+            boundary_from_content_type("multipart/form-data; name=x; boundary=\"a b\""),
+            Some("a b".to_string())
+        );
+        assert_eq!(
+            boundary_from_content_type("multipart/form-data; charset; boundary=abc123"),
+            Some("abc123".to_string())
+        );
+        assert_eq!(boundary_from_content_type("application/json"), None);
+    }
+
+    #[test]
+    fn multipart_upload_extraction() {
+        let body = b"--boundary13\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4 bytes\r\n--boundary13--\r\n";
+        let data = multipart_upload("multipart/form-data; boundary=boundary13", body);
+        assert_eq!(data.as_deref(), Some(&b"%PDF-1.4 bytes"[..]));
+    }
+
+    #[test]
+    fn multipart_ignores_other_fields() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n\r\nPDFDATA\r\n--b--\r\n";
+        let data = multipart_upload("multipart/form-data; boundary=b", body);
+        assert_eq!(data.as_deref(), Some(&b"PDFDATA"[..]));
+    }
+
+    #[test]
+    fn multipart_missing_file_is_none() {
+        let body =
+            b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--b--\r\n";
+        assert!(multipart_upload("multipart/form-data; boundary=b", body).is_none());
+        assert!(multipart_upload("application/json", b"--b--").is_none());
+    }
+
+    #[test]
+    fn url_validation_contract() {
+        assert!(validate_article_url("https://example.com/a-post").is_ok());
+        assert!(validate_article_url("http://example.com").is_ok());
+        assert!(validate_article_url("ftp://example.com/x").is_err());
+        assert!(validate_article_url("not a url").is_err());
+        assert!(validate_article_url("   ").is_err());
+        assert!(validate_article_url("").is_err());
+    }
+
+    #[test]
+    fn title_form_parsing() {
+        // Form path: last value wins, whitespace trimmed.
+        let body = b"title=First&title=Second";
+        assert_eq!(
+            title_from_request("application/x-www-form-urlencoded", body).unwrap(),
+            "Second"
+        );
+        // Missing field -> empty (-> "title must not be empty" upstream).
+        assert_eq!(
+            title_from_request("application/x-www-form-urlencoded", b"other=1").unwrap(),
+            ""
+        );
+        // JSON path.
+        assert_eq!(
+            title_from_request("application/json", br#"{"title": " New "}"#).unwrap(),
+            "New"
+        );
+        // Non-string JSON title -> 400.
+        assert!(title_from_request("application/json", br#"{"title": 42}"#).is_err());
+        // Malformed JSON -> 400.
+        assert!(title_from_request("application/json", b"{").is_err());
+    }
+}

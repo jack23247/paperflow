@@ -1,0 +1,11 @@
+# The Rust side depends on markitdown's conversion behavior and response
+# shape, so the version is pinned exactly. Bump deliberately (check the
+# upstream changelog for converter-output changes).
+#
+# Extras:
+#   pdf  -> pdfminer-six + pdfplumber (PDF text extraction)
+#   docx -> mammoth + lxml             (Word)
+#   pptx -> python-pptx                (PowerPoint)
+#   xlsx -> openpyxl + pandas          (Excel)
+# EPUB support is built into the base package (no extra needed).
+markitdown[docx,pdf,pptx,xlsx]==0.1.10

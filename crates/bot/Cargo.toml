@@ -1,0 +1,23 @@
+[package]
+name = "paperflow-bot"
+version.workspace = true
+edition.workspace = true
+description = "Paperflow Telegram bot: long-polls the Bot API and ingests articles/PDFs via the backend HTTP API."
+
+[[bin]]
+name = "paperflow-bot"
+path = "src/main.rs"
+
+[lib]
+name = "paperflow_bot"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+regex.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

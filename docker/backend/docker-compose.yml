@@ -1,0 +1,75 @@
+# Paperflow backend — REST API + site generation pipeline (Rust, port
+# 8000)
+#
+# Standalone deployment: `docker compose up --build` from this directory
+# brings up just the backend (project `paperflow-backend`). State lives in
+# the storage/ directories at the repo root (see the volume comments below).
+# The repo-root docker-compose.yml includes this file for the full stack;
+# the root project name then overrides this one.
+#
+# The build context is the repo root (../..): the image is built from the
+# Cargo workspace (Cargo.toml + crates/ at the root), so the root
+# .dockerignore applies.
+#
+# The backend depends on the converter sidecar (document/PDF conversion via
+# markitdown), so this file includes it — a standalone backend deployment
+# brings the converter up with it, exactly like docker/bot/ includes this
+# file to pull in its backend dependency.
+name: paperflow-backend
+
+include:
+  - ../../converter/docker-compose.yml
+
+services:
+  backend:
+    build:
+      context: ../..
+      dockerfile: docker/backend/Dockerfile
+    image: paperflow-backend
+    environment:
+      TZ: ${TZ:-UTC}
+      SITE_TITLE: ${SITE_TITLE:-Paperflow}
+      DATA_DIR: /data
+      STATIC_DIR: /static
+      API_HOST: 0.0.0.0
+      API_PORT: "8000"
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      ENABLE_SUMMARIZATION: ${ENABLE_SUMMARIZATION:-}
+      ENABLE_MD_CLEANUP: ${ENABLE_MD_CLEANUP:-}
+      ENABLE_META_REPAIR: ${ENABLE_META_REPAIR:-}
+      # Browser-reachable base URLs (interpolated from the host .env like the
+      # OPENAI_* vars above): READER_URL builds the absolute 303 redirect
+      # target after a form-based API call; PUBLIC_API_URL is the form-action
+      # base embedded in the generated manage.html.
+      READER_URL: ${READER_URL:-}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
+      # Converter sidecar as reachable inside the compose network. Hardcoded
+      # (not interpolated from the host .env) like the bot's PAPERFLOW_API_URL:
+      # it is a service-to-service URL, and a host value would be unreachable
+      # from inside the container network.
+      CONVERTER_URL: http://converter:8000
+    volumes:
+      # Bind-mounted host directories (paths relative to this file, i.e.
+      # the repo root's storage/), so a deploy can back up its state as
+      # plain files without any Docker-specific step:
+      #   storage/data   — SQLite database + in-flight build work dir
+      #   storage/static — documentation source tree + built site
+      - ../../storage/data:/data
+      - ../../storage/static:/static
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      converter:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "curl -fsS -o /dev/null http://127.0.0.1:8000/health"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped

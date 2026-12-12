@@ -1,0 +1,185 @@
+/* Zero-JS e-ink reader stylesheet (decision 31).
+   Companion to the in-process site generator (crates/api/src/sitegen.rs);
+   it replaces the old external build pipeline's theme plus the
+   theme/custom.css overlay with a single standalone stylesheet. Goals:
+   - maximum contrast, always light (e-ink panels have no backlight);
+   - a fully server-provided monospace typeface: Courier Prime,
+     vendored under theme/fonts/, so every glyph is fetched from the
+     server;
+   - justified body text;
+   - a slim 34px sticky title bar: a Contents link plus the page label,
+     and nothing else (no sidebar, no theme switcher, no search, no
+     print);
+   - zero JavaScript: document switching goes through the static hub
+     page (toc.html), linked from every page's title bar. */
+
+.courier-prime-regular {
+  font-family: "Courier Prime", monospace;
+  font-weight: 400;
+  font-style: normal;
+}
+
+.courier-prime-bold {
+  font-family: "Courier Prime", monospace;
+  font-weight: 700;
+  font-style: normal;
+}
+
+.courier-prime-regular-italic {
+  font-family: "Courier Prime", monospace;
+  font-weight: 400;
+  font-style: italic;
+}
+
+.courier-prime-bold-italic {
+  font-family: "Courier Prime", monospace;
+  font-weight: 700;
+  font-style: italic;
+}
+
+
+@font-face {
+    font-family: "Courier Prime";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: url("fonts/CourierPrime-Regular.ttf") format("truetype");
+}
+
+@font-face {
+    font-family: "Courier Prime";
+    font-style: normal;
+    font-weight: 700;
+    font-display: swap;
+    src: url("fonts/CourierPrime-Bold.ttf") format("truetype");
+}
+
+@font-face {
+    font-family: "Courier Prime";
+    font-style: italic;
+    font-weight: 400;
+    font-display: swap;
+    src: url("fonts/CourierPrime-Italic.ttf") format("truetype");
+}
+
+@font-face {
+    font-family: "Courier Prime";
+    font-style: italic;
+    font-weight: 700;
+    font-display: swap;
+    src: url("fonts/CourierPrime-BoldItalic.ttf") format("truetype");
+}
+
+
+html {
+    font-family: "Courier Prime", "Courier New", monospace;
+    background-color: #ffffff;
+    color: #000000;
+}
+
+body {
+    margin: 0;
+    background-color: #ffffff;
+    color: #000000;
+    font-size: 18px;
+}
+
+/* --- Slim sticky title bar ---------------------------------------------------
+    Content pages only: the hub page (toc.html) has no bar, it opens with a
+    literal <h1>. */
+#menu-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 1em;
+    height: 34px;
+    box-sizing: border-box;
+    padding-inline: 1em;
+    border-block-end: 1px solid #000000;
+    background-color: #ffffff;
+}
+
+/* Black links: maximum contrast; the underline identifies them. */
+#menu-bar .contents-link {
+    color: #000000;
+    text-decoration: underline;
+    white-space: nowrap;
+}
+
+#menu-bar .page-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* --- Content ------------------------------------------------------------------ */
+#content {
+    max-width: 50em;
+    margin-inline: auto;
+    padding: 1.5em;
+}
+
+/* Justified body text. hyphens: auto is a progressive enhancement; the
+   document carries lang="en", and engines without hyphenation simply
+   ignore the property. */
+#content p,
+#content li,
+#content dd,
+#content dt,
+#content td {
+    text-align: justify;
+    hyphens: auto;
+}
+
+#content h1,
+#content h2,
+#content h3,
+#content h4,
+#content h5,
+#content h6 {
+    color: #000000;
+    font-weight: 700;
+}
+
+#content a {
+    text-decoration: underline;
+}
+
+#content code {
+    font-style: italic;
+}
+
+#content pre {
+    font-style: italic;
+    padding: 0.75em;
+    overflow-x: auto;
+}
+
+#content pre code {
+    font-style: italic;
+}
+
+#content blockquote {
+    border-left: 2px solid #000000;
+    margin-inline-start: 0;
+    padding-inline-start: 1em;
+}
+
+#content table,
+#content th,
+#content td {
+    color: #000000;
+}
+
+#content th,
+#content td {
+    border: 1px solid #000000;
+    padding: 0.25em 0.5em;
+}
+
+/* --- Contents hub page (toc.html) ---------------------------------------------
+    The hub is a plain page rendered like any other: a literal <h1> heading
+    and <section>/<h2>-led link lists. The #content rules above style it; no
+    extra chrome is needed. */
