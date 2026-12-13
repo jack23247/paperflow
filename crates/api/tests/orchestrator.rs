@@ -361,13 +361,100 @@ fn duplicate_doi_rejected() {
         Some("A. Singh, B. Lee"),
     );
     let first = h.pipeline.process_paper(&pdf).unwrap();
-    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    // A different PDF carrying the same DOI: the byte-identity dedup must not
+    // fire, so the DOI check is what rejects it. Re-uploading the very same
+    // bytes is covered by duplicate_bytes_rejected.
+    let other = build_pdf(
+        &[
+            "Attention Is All You Need",
+            "A. Singh, B. Lee",
+            "2017",
+            "DOI: 10.1234/abc.def.2017.001",
+            "Proceedings of the 5th Cool Conference",
+            "An extra body line.",
+        ],
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    assert_ne!(other, pdf, "the fixture must differ in bytes");
+    let err = h.pipeline.process_paper(&other).unwrap_err();
     match err {
         PipelineError::DuplicatePaper(existing) => {
             assert_eq!(existing.slug, first.paper.slug)
         }
         other => panic!("expected DuplicatePaperError, got {other:?}"),
     }
+}
+
+#[test]
+fn duplicate_bytes_rejected_without_a_doi() {
+    // The regression this fixes: a paper with no DOI in its metadata used to be
+    // ingested twice (the slug just gained a `-2` suffix), so re-uploading an
+    // already-uploaded paper looked like a success.
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &["No DOI In Here", "A. Singh", "2017", "Some body text."],
+        Some("Undelegated Paper"),
+        Some("A. Singh"),
+    );
+    let first = h.pipeline.process_paper(&pdf).unwrap();
+    assert!(first.paper.doi.is_empty(), "the fixture must carry no DOI");
+
+    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    match err {
+        PipelineError::DuplicateDigestPaper(existing) => {
+            assert_eq!(existing.slug, first.paper.slug)
+        }
+        other => panic!("expected DuplicateDigestPaper, got {other:?}"),
+    }
+    // Still exactly one paper, and no digest left behind for a second one.
+    assert_eq!(h.db.list_papers().unwrap().len(), 1);
+}
+
+#[test]
+fn different_bytes_with_the_same_title_still_get_distinct_slugs() {
+    // Byte-identity dedup must not swallow genuinely different documents that
+    // happen to share a title.
+    let h = paper_harness();
+    let pdf_a = build_pdf_with_gap(&["Same Title", "body a"], None, None, 48);
+    let pdf_b = build_pdf_with_gap(&["Same Title", "body b"], None, None, 48);
+    let first = h.pipeline.process_paper(&pdf_a).unwrap();
+    let second = h.pipeline.process_paper(&pdf_b).unwrap();
+    assert_eq!(second.paper.slug, format!("{}-2", first.paper.slug));
+}
+
+#[test]
+fn deleting_a_paper_makes_its_bytes_uploadable_again() {
+    let h = paper_harness();
+    let pdf = build_pdf(&["Reuploadable Paper", "body"], None, None);
+    let outcome = h.pipeline.process_paper(&pdf).unwrap();
+    let slug = outcome.paper.slug.clone();
+    assert!(h.pipeline.delete_paper(&slug).unwrap());
+
+    // The digest went with the row, so the same bytes publish cleanly.
+    let again = h.pipeline.process_paper(&pdf).unwrap();
+    assert_eq!(again.paper.slug, slug);
+}
+
+#[test]
+fn a_failed_build_leaves_no_digest_behind() {
+    // Otherwise a build failure would permanently block a retry of those bytes.
+    let h = paper_harness();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let pdf = build_pdf(&["Will Fail To Build", "body"], None, None);
+    assert!(matches!(
+        h.pipeline.process_paper(&pdf).unwrap_err(),
+        PipelineError::Build(_)
+    ));
+    assert_eq!(h.db.list_papers().unwrap().len(), 0);
+    // The theme is back, so the same upload now succeeds.
+    fs::write(
+        h.settings.static_dir.join("theme").join("style.css"),
+        "body { margin: 0 }",
+    )
+    .unwrap();
+    assert!(h.pipeline.process_paper(&pdf).is_ok());
 }
 
 #[test]
@@ -1193,6 +1280,20 @@ fn concurrent_duplicate_doi_papers_reject_second_under_lock() {
         Some("Concurrent Paper"),
         Some("A. Author"),
     ));
+    // The same DOI on *different* bytes: identical bytes would be caught by
+    // the byte-identity dedup instead, and this test is about the DOI race.
+    let other = Arc::new(build_pdf(
+        &[
+            "Concurrent Paper",
+            "A. Author",
+            "2017",
+            "DOI: 10.1234/abc.def.2017.001",
+            "Proceedings of the 5th Cool Conference",
+            "An extra body line.",
+        ],
+        Some("Concurrent Paper"),
+        Some("A. Author"),
+    ));
     let pipeline = Arc::new(h.pipeline);
 
     let (r1, r2) = std::thread::scope(|s| {
@@ -1201,7 +1302,7 @@ fn concurrent_duplicate_doi_papers_reject_second_under_lock() {
         let j1 = s.spawn(move || p1.process_paper(&b1));
 
         let p2 = Arc::clone(&pipeline);
-        let b2 = Arc::clone(&pdf);
+        let b2 = Arc::clone(&other);
         let j2 = s.spawn(move || p2.process_paper(&b2));
 
         (j1.join().unwrap(), j2.join().unwrap())
@@ -1240,6 +1341,13 @@ fn concurrent_same_title_papers_without_doi_get_distinct_slugs() {
         Some("Same Title"),
         None,
     ));
+    // Different bytes, same title: identical bytes would be rejected by the
+    // byte-identity dedup, and this test is about slug collisions.
+    let other = Arc::new(build_pdf(
+        &["A different plain body without DOI 2026"],
+        Some("Same Title"),
+        None,
+    ));
     let pipeline = Arc::new(h.pipeline);
 
     let (r1, r2) = std::thread::scope(|s| {
@@ -1248,7 +1356,7 @@ fn concurrent_same_title_papers_without_doi_get_distinct_slugs() {
         let j1 = s.spawn(move || p1.process_paper(&b1));
 
         let p2 = Arc::clone(&pipeline);
-        let b2 = Arc::clone(&pdf);
+        let b2 = Arc::clone(&other);
         let j2 = s.spawn(move || p2.process_paper(&b2));
 
         (j1.join().unwrap(), j2.join().unwrap())

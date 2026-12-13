@@ -48,7 +48,7 @@ and Documents.
 - Extract Markdown and metadata (title, authors, year, venue and DOI) from the PDF without external lookups.
 - Optionally generate a comprehensive LLM summary covering key takeaways, abstract, background and conclusions. Prepend it under **Generated Summary**; publish the extracted content even if summarization fails.
 - Store metadata in SQLite and reference `src/papers/<slug>.md`, with a metadata table at the beginning of the page. Do not retain the original PDF.
-- Reject duplicate DOIs with HTTP 409 and a visible error in the management UI. Papers without a DOI may receive suffixed slugs (`-2`, `-3`, …).
+- Reject a re-upload of bytes that are already stored, and reject a duplicate DOI, both with HTTP 409 and a visible error in the management UI. The byte check is the digest of the uploaded PDF, so it also covers papers whose metadata carries no DOI. Papers that differ in content but carry no DOI may still receive suffixed slugs (`-2`, `-3`, …).
 
 #### Pipeline B: Web articles
 
@@ -61,7 +61,7 @@ and Documents.
 - Accept `.docx`, `.pptx`, `.xlsx`, `.epub`, `.md` and `.txt` uploads.
 - Convert office formats and EPUB using the converter service; store Markdown and plain text as-is.
 - Persist records in SQLite and publish to `src/documents/<slug>.md`.
-- Documents have no natural unique key: repeated titles receive suffixed slugs rather than duplicate errors.
+- Documents have no natural unique key beyond the upload itself: a re-upload of *different* bytes receives a suffixed slug, while byte-identical re-uploads are rejected with HTTP 409 (the digest of the uploaded bytes is their dedup key).
 - Apply `MAX_UPLOAD_MB` to papers and documents alike. Reject failed conversions with an appropriate HTTP error; never publish partial content.
 
 #### Pipeline D: Management
@@ -70,7 +70,10 @@ Provide a REST API and a zero-JS management page (`manage.html`) for uploading
 papers and documents, ingesting URLs, and managing stored content. The book
 itself serves as the library inspector. Forms wait for processing and the site
 rebuild to complete, then receive HTTP 303 redirects to the management page.
-There is no separate administrative application or client-side progress bar.
+A failed submission instead receives a small themed HTML error page carrying
+the reason and a link back to the management page (and, for a duplicate, to the
+item that is already stored). There is no separate administrative application
+or client-side progress bar.
 
 ### 4. Technical constraints
 
@@ -132,6 +135,16 @@ reader's nginx proxies to the backend — no API base URL configuration is
 needed. JSON clients without `Accept: text/html` receive normal JSON
 responses.
 
+Duplicate and failed submissions are visible in the browser: the API answers a
+form post (`Accept: text/html`) with a themed error page reusing the book's
+stylesheet, while keeping the documented status code. Programmatic clients keep
+the JSON `detail` body unchanged.
+
+> **Upgrade note.** Upload digests are recorded from the moment this behaviour
+> ships. Original PDFs and documents are not retained, so items ingested
+> *before* the upgrade have no recorded digest and a byte-identical re-upload
+> of those still succeeds. From then on every ingestion is covered.
+
 ### Telegram
 
 The optional bot accepts PDFs, supported documents and article links, forwards
@@ -143,10 +156,10 @@ allowlist in `.env`. The bot publishes no ports.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/papers/upload` | Upload PDF |
+| POST | `/api/papers/upload` | Upload PDF (409 on a duplicate DOI or identical bytes) |
 | GET | `/api/papers` | List papers |
 | DELETE | `/api/papers/{slug}` | Delete paper |
-| POST | `/api/documents/upload` | Upload document |
+| POST | `/api/documents/upload` | Upload document (409 on identical bytes) |
 | GET | `/api/documents` | List documents |
 | GET | `/api/documents/{slug}` | Retrieve document |
 | DELETE | `/api/documents/{slug}` | Delete document |

@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
-use crate::models::{BuildRecord, DocumentRecord, PaperRecord, WebRecord};
+use crate::models::{BuildRecord, DigestKind, DocumentRecord, PaperRecord, WebRecord};
 
 /// Local alias so method signatures read `Result<T>` (errors are [`DbError`]).
 type Result<T> = std::result::Result<T, DbError>;
@@ -71,6 +71,20 @@ CREATE TABLE IF NOT EXISTS documents (
     format TEXT NOT NULL DEFAULT '',
     markdown_path TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+-- Additive (upload dedup): SHA-256 of the ingested byte stream per library
+-- item. The original PDF/documents are not retained, so the digest of the
+-- upload is the only durable "already uploaded" key next to a paper's DOI and
+-- a web article's URL. Rows are recorded when an item is published and purged
+-- when it is deleted, which makes a deleted item re-uploadable. No extra
+-- index: the primary key serves the digest lookup.
+CREATE TABLE IF NOT EXISTS content_digests (
+    kind TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, sha256)
 );
 "#;
 
@@ -334,6 +348,65 @@ impl Database {
             .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))?)
     }
 
+    // --- Upload digests --------------------------------------------------------------
+
+    /// Record that `slug` in library `kind` was ingested from the byte stream
+    /// with this SHA-256 hex digest.
+    ///
+    /// Callers hold the ingestion lock and have already checked
+    /// [`Database::find_digest`], so the `(kind, sha256)` primary key is the
+    /// race-safe backstop rather than the normal path; a violation surfaces as
+    /// [`DbError::Sql`] and the caller rolls the item back.
+    pub fn record_digest(
+        &self,
+        kind: DigestKind,
+        sha256: &str,
+        slug: &str,
+        created_at: &str,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO content_digests (kind, sha256, slug, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![kind.as_str(), sha256, slug, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// The slug stored for this digest in library `kind`, if any.
+    pub fn find_digest(&self, kind: DigestKind, sha256: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT slug FROM content_digests WHERE kind = ?1 AND sha256 = ?2",
+                params![kind.as_str(), sha256],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The digest recorded for `slug` in library `kind`, if any. Items
+    /// ingested before the digest table existed have no row.
+    pub fn digest_of(&self, kind: DigestKind, slug: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT sha256 FROM content_digests WHERE kind = ?1 AND slug = ?2",
+                params![kind.as_str(), slug],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Forget every digest recorded for `slug` in library `kind`, so the item
+    /// can be ingested again after deletion.
+    pub fn delete_digests_for(&self, kind: DigestKind, slug: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM content_digests WHERE kind = ?1 AND slug = ?2",
+            params![kind.as_str(), slug],
+        )?;
+        Ok(())
+    }
+
     // --- Builds --------------------------------------------------------------------
 
     pub fn insert_build(
@@ -428,7 +501,7 @@ mod tests {
         db.lock()
             .execute_batch(
                 "DROP TABLE papers; DROP TABLE web_articles; DROP TABLE documents; \
-                 DROP TABLE builds;",
+                 DROP TABLE content_digests; DROP TABLE builds;",
             )
             .unwrap();
 
@@ -447,6 +520,70 @@ mod tests {
             Err(DbError::Sql(_))
         ));
         assert!(matches!(db.get_document("x"), Err(DbError::Sql(_))));
+        assert!(matches!(
+            db.find_digest(DigestKind::Paper, "abc"),
+            Err(DbError::Sql(_))
+        ));
+        assert!(matches!(
+            db.digest_of(DigestKind::Document, "x"),
+            Err(DbError::Sql(_))
+        ));
         assert!(matches!(db.last_build(), Err(DbError::Sql(_))));
+    }
+
+    #[test]
+    fn digests_round_trip_and_are_scoped_per_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+
+        assert_eq!(db.find_digest(DigestKind::Paper, "abc").unwrap(), None);
+        assert_eq!(db.digest_of(DigestKind::Paper, "x").unwrap(), None);
+
+        db.record_digest(
+            DigestKind::Paper,
+            "abc",
+            "some-paper",
+            "2024-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            db.find_digest(DigestKind::Paper, "abc").unwrap(),
+            Some("some-paper".to_string())
+        );
+        assert_eq!(
+            db.digest_of(DigestKind::Paper, "some-paper").unwrap(),
+            Some("abc".to_string())
+        );
+        // The other library is untouched by the same digest...
+        assert_eq!(db.find_digest(DigestKind::Document, "abc").unwrap(), None);
+        db.record_digest(
+            DigestKind::Document,
+            "abc",
+            "some-doc",
+            "2024-01-02T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            db.find_digest(DigestKind::Document, "abc").unwrap(),
+            Some("some-doc".to_string())
+        );
+        // ...and a second record of the same pair is a primary-key violation.
+        assert!(db
+            .record_digest(
+                DigestKind::Paper,
+                "abc",
+                "other-paper",
+                "2024-01-03T00:00:00Z"
+            )
+            .is_err());
+
+        db.delete_digests_for(DigestKind::Paper, "some-paper")
+            .unwrap();
+        assert_eq!(db.find_digest(DigestKind::Paper, "abc").unwrap(), None);
+        // Deleting one library's digest leaves the other's in place.
+        assert_eq!(
+            db.find_digest(DigestKind::Document, "abc").unwrap(),
+            Some("some-doc".to_string())
+        );
     }
 }

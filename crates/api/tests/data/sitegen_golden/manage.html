@@ -19,7 +19,7 @@
 <section class="manage-group">
 <h2>Upload a PDF paper</h2>
 <form method="post" enctype="multipart/form-data" action="/api/papers/upload">
-  <input type="file" name="file" required>
+  <input type="file" name="file" accept=".pdf,application/pdf" required>
   <input type="submit" value="Upload">
 </form>
 </section>

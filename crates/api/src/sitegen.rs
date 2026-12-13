@@ -288,7 +288,7 @@ impl SiteGenerator {
         let mut parts: Vec<String> = vec![
             "<main id=\"content\">".to_string(),
             "<h1>Manage</h1>".to_string(),
-            "\n<section class=\"manage-group\">\n<h2>Upload a PDF paper</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
+            "\n<section class=\"manage-group\">\n<h2>Upload a PDF paper</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" accept=\".pdf,application/pdf\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
             "\n<section class=\"manage-group\">\n<h2>Upload a document</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/documents/upload\">\n  <input type=\"file\" name=\"file\" accept=\".docx,.pptx,.xlsx,.epub,.md,.txt\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
             "\n<section class=\"manage-group\">\n<h2>Ingest a web article</h2>\n<form method=\"post\" action=\"/api/web\">\n  <input type=\"url\" name=\"url\" placeholder=\"https://…\" required>\n  <input type=\"submit\" value=\"Ingest\">\n</form>\n</section>".to_string(),
         ];
@@ -399,7 +399,10 @@ fn file_stem(target: &str) -> String {
 
 /// Python's ``html.escape(value)`` (quote=True default): escape the five
 /// markup-significant characters.
-fn html_escape(value: &str) -> String {
+///
+/// Crate-visible because the API's error pages ([`crate::api`]) render user
+/// and database derived text through the same escaping.
+pub(crate) fn html_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {

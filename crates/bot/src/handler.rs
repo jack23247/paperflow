@@ -154,8 +154,10 @@ async fn process_paper(
 }
 
 /// The office-document flow (Pipeline C): ack, fetch, upload to the document
-/// endpoint, reply. There is no duplicate rejection — the backend suffixes
-/// colliding slugs — so only 201 is a success.
+/// endpoint, reply. A byte-identical re-upload is rejected with 409 (the
+/// backend keys documents on the digest of the uploaded bytes); a re-upload of
+/// *different* bytes still succeeds with a suffixed slug, so only 201 and 409
+/// have dedicated replies.
 async fn process_office_document(
     settings: &BotSettings,
     api: &TelegramApi,
@@ -198,6 +200,8 @@ async fn process_office_document(
     };
     let reply = if status == 201 {
         document_success_reply(settings, &body, &filename)
+    } else if status == 409 {
+        duplicate_reply(settings, &body)
     } else {
         document_failure_reply(status, &body)
     };

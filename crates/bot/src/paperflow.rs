@@ -65,8 +65,9 @@ impl PaperflowClient {
 
     /// Upload an office document / markdown / text (multipart `file` field,
     /// long request timeout — conversion and the site build can take minutes).
-    /// Unlike papers there is no duplicate rejection: the backend suffixes the
-    /// slug instead of answering 409.
+    /// Unlike papers the document pipeline has no DOI, so the backend keys
+    /// duplicates on the digest of the uploaded bytes: a byte-identical
+    /// re-upload answers 409, while different bytes get a suffixed slug.
     pub async fn upload_document(
         &self,
         filename: &str,

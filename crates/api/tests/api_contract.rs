@@ -119,6 +119,16 @@ fn form_request(uri: &str, pairs: &[(&str, &str)]) -> Request<Body> {
         .unwrap()
 }
 
+/// A form submission from the management page: a browser sends
+/// `Accept: text/html`, so a failure must answer with the HTML error page.
+fn form_request_with_html(uri: &str, pairs: &[(&str, &str)]) -> Request<Body> {
+    let mut request = form_request(uri, pairs);
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    request
+}
+
 fn upload_request(pdf: &[u8], filename: &str) -> Request<Body> {
     let boundary = "----paperflowtestboundary7654321";
     let mut body: Vec<u8> = format!(
@@ -245,7 +255,21 @@ async fn duplicate_doi_409_with_existing() {
     assert_eq!(status, StatusCode::CREATED);
     let first = json_body(&body);
 
-    let (status, _headers, body) = upload(&api.router, &pdf, "again.pdf").await;
+    // A *different* PDF that carries the same DOI: the byte-identity dedup
+    // must not fire, so the DOI check is what answers 409. Re-uploading the
+    // very same bytes is covered by duplicate_bytes_409.
+    let other_lines = [
+        "Attention Is All You Need (revision)",
+        "A. Singh, B. Lee",
+        "2017",
+        "DOI: 10.1234/abc.def.2017.001",
+        "Proceedings of the 5th Cool Conference",
+        "An extra body line.",
+    ];
+    let other = build_pdf(&other_lines, None, None);
+    assert_ne!(other, pdf, "the fixture must differ in bytes");
+
+    let (status, _headers, body) = upload(&api.router, &other, "again.pdf").await;
     assert_eq!(status, StatusCode::CONFLICT);
     let body = json_body(&body);
     assert_eq!(body["existing"]["slug"], first["slug"]);
@@ -254,6 +278,78 @@ async fn duplicate_doi_409_with_existing() {
     let (_status, _headers, body) =
         send(&api.router, empty_request(Method::GET, "/api/papers")).await;
     assert_eq!(json_body(&body).as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_bytes_409_without_a_doi() {
+    // The regression this fixes: a paper whose metadata carries no DOI used to
+    // be ingested twice (the slug just gained a `-2` suffix), so re-uploading
+    // an already-uploaded paper from the management page looked like a success.
+    let (_temp, api) = setup(None);
+    let lines = ["No DOI Here", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let (status, _headers, body) = upload(&api.router, &pdf, "paper.pdf").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = json_body(&body);
+    assert_eq!(first["doi"], "", "the fixture must carry no DOI");
+
+    let (status, _headers, body) = upload(&api.router, &pdf, "again.pdf").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let body = json_body(&body);
+    assert_eq!(body["existing"]["slug"], first["slug"]);
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains(&first["slug"].as_str().unwrap().to_string()));
+
+    let (_status, _headers, body) =
+        send(&api.router, empty_request(Method::GET, "/api/papers")).await;
+    assert_eq!(json_body(&body).as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_bytes_409_is_html_for_a_browser_form() {
+    // The management page posts a plain form: a duplicate must answer with a
+    // readable page, not a JSON blob and not a 303 that hides the failure.
+    let (_temp, api) = setup(None);
+    let lines = ["No DOI Here Either", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let mut request = upload_request(&pdf, "paper.pdf");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, _body) = send(&api.router, request).await;
+    // The success path is unchanged: a browser form post still redirects.
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let mut request = upload_request(&pdf, "again.pdf");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, headers, body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html")));
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Already in the library"));
+    assert!(body.contains("/manage.html"));
+}
+
+#[tokio::test]
+async fn non_pdf_upload_is_400() {
+    // The management form's `accept` attribute is advisory, so the backend
+    // enforces the PDF contract on the bytes themselves.
+    let (_temp, api) = setup(None);
+    let (status, _headers, body) = upload(&api.router, b"plain text, not a pdf", "paper.pdf").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(json_body(&body)["detail"]
+        .as_str()
+        .unwrap()
+        .contains("not a PDF"));
 }
 
 #[tokio::test]
@@ -682,6 +778,97 @@ async fn document_converter_unreachable_502() {
     let (_temp, api) = doc_setup(vec![Err("connection refused".to_string())]);
     let (status, _headers, _body) = upload_document(&api.router, b"bytes", "deck.pptx").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn document_duplicate_bytes_409() {
+    // Documents have no DOI or URL, so the digest of the uploaded bytes is
+    // their dedup key: a byte-identical re-upload is a conflict, while
+    // different bytes with the same title still get a suffixed slug.
+    let (_temp, api) = setup(None);
+    let (status, _headers, body) = upload_document(&api.router, b"# Notes\n", "notes.md").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = json_body(&body);
+    let slug = first["slug"].as_str().unwrap().to_string();
+
+    let (status, _headers, body) = upload_document(&api.router, b"# Notes\n", "copy.md").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json_body(&body)["existing"]["slug"], slug);
+    assert!(json_body(&body)["detail"].as_str().unwrap().contains(&slug));
+
+    let (_status, _headers, body) =
+        send(&api.router, empty_request(Method::GET, "/api/documents")).await;
+    assert_eq!(json_body(&body).as_array().unwrap().len(), 1);
+
+    // Different bytes, same title: not a duplicate.
+    let (status, _headers, body) =
+        upload_document(&api.router, b"# Notes, revised\n", "notes.md").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(json_body(&body)["slug"], slug);
+}
+
+#[tokio::test]
+async fn document_delete_makes_its_bytes_uploadable_again() {
+    let (_temp, api) = setup(None);
+    let (_status, _headers, body) = upload_document(&api.router, b"# Again\n", "again.md").await;
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+    let (status, _headers, _body) = send(
+        &api.router,
+        empty_request(Method::DELETE, &format!("/api/documents/{slug}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _headers, _body) = upload_document(&api.router, b"# Again\n", "again.md").await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn form_failures_render_html_for_browsers() {
+    // Every management form failure must be readable in the browser: the real
+    // status code plus a themed page, never a raw JSON blob.
+    let (_temp, api) = setup(None);
+
+    // 415: an unsupported document format.
+    let mut request = document_upload_request(b"x", "paper.exe");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, headers, body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html")));
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Unsupported format"), "{body}");
+    assert!(body.contains("/manage.html"));
+
+    // 404: renaming an unknown slug from the management form.
+    let (status, _headers, body) = send(
+        &api.router,
+        form_request_with_html("/api/documents/nope/rename", &[("title", "Whatever")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Not found"), "{body}");
+
+    // 400: an empty title from the management form.
+    let (status, _headers, body) = send(
+        &api.router,
+        form_request_with_html("/api/web/x/rename", &[("title", "  ")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Bad request"), "{body}");
+
+    // 422: a web form submission with no url field.
+    let (status, _headers, body) = send(&api.router, form_request_with_html("/api/web", &[])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("Bad request"), "{body}");
 }
 
 #[tokio::test]

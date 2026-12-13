@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use paperflow_core::config::Settings;
 use paperflow_core::db::Database;
 use paperflow_core::models::{
-    BuildRecord, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord, WebRecord,
+    BuildRecord, DigestKind, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord, WebRecord,
 };
 use paperflow_core::text::{head, slugify};
 use paperflow_core::timeutil::utc_now_iso;
@@ -159,6 +159,15 @@ pub enum PipelineError {
     /// rare path.
     #[error("paper with DOI already stored")]
     DuplicatePaper(Box<PaperRecord>),
+    /// The exact same PDF bytes are already stored as a paper -> 409. This is
+    /// the dedup for uploads whose metadata carries no DOI, where a DOI match
+    /// cannot fire; the API builds the detail from the existing record.
+    #[error("identical PDF already stored")]
+    DuplicateDigestPaper(Box<PaperRecord>),
+    /// The exact same document bytes are already stored -> 409. Boxed as
+    /// above.
+    #[error("identical document already stored")]
+    DuplicateDigestDocument(Box<DocumentRecord>),
     /// Unfetchable URL or empty article body -> 400.
     #[error("{0}")]
     Web(#[from] WebError),
@@ -401,11 +410,45 @@ impl Pipeline {
 
     // --- paper pipeline ----------------------------------------------------------
 
+    /// The paper already stored from these exact bytes, if any.
+    ///
+    /// A digest row whose paper is gone is not a duplicate: the delete path
+    /// purges digests, so this only guards against a half-removed row and
+    /// lets the upload proceed rather than 409 on a phantom record.
+    fn find_duplicate_paper(&self, digest: &str) -> Result<Option<PaperRecord>, PipelineError> {
+        let Some(slug) = self.db.find_digest(DigestKind::Paper, digest)? else {
+            return Ok(None);
+        };
+        Ok(self.db.get_paper(&slug)?)
+    }
+
+    /// The document already stored from these exact bytes, if any.
+    fn find_duplicate_document(
+        &self,
+        digest: &str,
+    ) -> Result<Option<DocumentRecord>, PipelineError> {
+        let Some(slug) = self.db.find_digest(DigestKind::Document, digest)? else {
+            return Ok(None);
+        };
+        Ok(self.db.get_document(&slug)?)
+    }
+
     /// Process an uploaded PDF and publish it into the book.
     pub fn process_paper(&self, pdf_bytes: &[u8]) -> Result<PaperOutcome, PipelineError> {
         if pdf_bytes.is_empty() {
             return Err(PaperError("empty upload".into()).into());
         }
+        // 0. Byte-identity dedup. The digest covers the *uploaded bytes*, so
+        //    LLM summarization/cleanup nondeterminism cannot affect it, and it
+        //    runs before extraction: a re-upload of a file that is already in
+        //    the book is rejected without parsing it or running any LLM pass.
+        //    This is the dedup for papers whose metadata carries no DOI, where
+        //    the DOI check below cannot fire.
+        let digest = digest_hex(pdf_bytes);
+        if let Some(existing) = self.find_duplicate_paper(&digest)? {
+            return Err(PipelineError::DuplicateDigestPaper(Box::new(existing)));
+        }
+
         // 1. Extract (no tree access, outside the lock). Plain text feeds the
         //    metadata heuristics and the summarizer; structured Markdown is
         //    what the reader page shows. One open document serves all three
@@ -477,6 +520,11 @@ impl Pipeline {
             if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
                 return Err(PipelineError::DuplicatePaper(Box::new(existing)));
             }
+            // Race-safe re-check of the byte-identity dedup: a concurrent
+            // upload may have claimed the digest since step 0.
+            if let Some(existing) = self.find_duplicate_paper(&digest)? {
+                return Err(PipelineError::DuplicateDigestPaper(Box::new(existing)));
+            }
             let slug = unique_slug(&self.db, &base_slug)?;
             let paper = PaperRecord {
                 slug: slug.clone(),
@@ -489,6 +537,16 @@ impl Pipeline {
                 created_at: utc_now_iso(),
             };
             self.db.insert_paper(&paper, has_summary)?;
+            // The digest is recorded with the row, inside the lock. A failure
+            // here rolls the paper back rather than being logged: publishing
+            // without a digest would silently disable dedup for this paper.
+            if let Err(exc) =
+                self.db
+                    .record_digest(DigestKind::Paper, &digest, &slug, &paper.created_at)
+            {
+                let _ = self.db.delete_paper(&slug);
+                return Err(exc.into());
+            }
             // NOTE: stage() sits outside the rollback try (Python parity): a
             // staging failure leaves the row behind, and later builds skip
             // the fileless row with a warning.
@@ -509,6 +567,7 @@ impl Pipeline {
             })();
             if let Err(exc) = result {
                 self.coordinator.discard(&work);
+                let _ = self.db.delete_digests_for(DigestKind::Paper, &slug);
                 let _ = self.db.delete_paper(&slug);
                 return Err(exc);
             }
@@ -527,6 +586,9 @@ impl Pipeline {
         let Some((paper, had_summary)) = self.db.get_paper_with_summary(slug)? else {
             return Ok(false);
         };
+        // Remember the digest so a failed delete can restore it: forgetting it
+        // would make the paper re-uploadable while it is still in the book.
+        let digest = self.db.digest_of(DigestKind::Paper, slug)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
@@ -537,14 +599,24 @@ impl Pipeline {
                     .join(format!("{slug}.md")),
             );
             self.db.delete_paper(slug)?; // summary entries are rebuilt from the DB
+                                         // Deleting the item makes those exact bytes uploadable again.
+            self.db.delete_digests_for(DigestKind::Paper, slug)?;
             self.build_and_commit(&work, &format!("delete paper {slug}"))
         })();
         if let Err(exc) = result {
             self.coordinator.discard(&work);
-            // Roll back: re-insert the row (best effort — a failing database
-            // cannot roll itself back).
+            // Roll back: re-insert the row and its digest (best effort — a
+            // failing database cannot roll itself back).
             if let Err(rollback) = self.db.insert_paper(&paper, had_summary) {
                 tracing::error!("paper delete rollback failed: {rollback}");
+            }
+            if let Some(digest) = digest.as_deref() {
+                if let Err(rollback) =
+                    self.db
+                        .record_digest(DigestKind::Paper, digest, slug, &paper.created_at)
+                {
+                    tracing::error!("paper digest rollback failed: {rollback}");
+                }
             }
             return Err(exc);
         }
@@ -736,9 +808,10 @@ impl Pipeline {
     /// extraction and article fetching). PDFs are not documents — they are
     /// refused here and belong to [`Pipeline::process_paper`].
     ///
-    /// Documents have no natural unique key (no DOI/URL), so there is no
-    /// duplicate rejection: a re-upload simply gets the next free slug
-    /// suffix, exactly like papers without a DOI.
+    /// Documents have no natural unique key (no DOI/URL), so a re-upload of
+    /// *different* bytes gets the next free slug suffix. Byte-identical
+    /// re-uploads are still rejected: the digest of the uploaded bytes is the
+    /// document's dedup key, checked before the (potentially slow) conversion.
     pub fn process_document(
         &self,
         filename: &str,
@@ -758,6 +831,14 @@ impl Pipeline {
                 DOCUMENT_EXTENSIONS.join(", ")
             ))
             .into());
+        }
+
+        // 0. Byte-identity dedup, ahead of the converter round trip: a
+        //    re-upload of a file that is already in the book is rejected
+        //    without converting it.
+        let digest = digest_hex(bytes);
+        if let Some(existing) = self.find_duplicate_document(&digest)? {
+            return Err(PipelineError::DuplicateDigestDocument(Box::new(existing)));
         }
 
         // 1. Obtain the content (outside the lock). Native formats skip the
@@ -810,6 +891,11 @@ impl Pipeline {
         //    consistent.
         let (slug, document) = {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Race-safe re-check: a concurrent upload may have claimed the
+            // digest since step 0.
+            if let Some(existing) = self.find_duplicate_document(&digest)? {
+                return Err(PipelineError::DuplicateDigestDocument(Box::new(existing)));
+            }
             let slug = unique_document_slug(&self.db, &base_slug)?;
             let document = DocumentRecord {
                 slug: slug.clone(),
@@ -819,6 +905,15 @@ impl Pipeline {
                 created_at: utc_now_iso(),
             };
             self.db.insert_document(&document)?;
+            // Recorded with the row, inside the lock; a failure rolls the
+            // document back rather than publishing it without a dedup key.
+            if let Err(exc) =
+                self.db
+                    .record_digest(DigestKind::Document, &digest, &slug, &document.created_at)
+            {
+                let _ = self.db.delete_document(&slug);
+                return Err(exc.into());
+            }
             // NOTE: stage() sits outside the rollback try (Python parity).
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
@@ -832,6 +927,7 @@ impl Pipeline {
             })();
             if let Err(exc) = result {
                 self.coordinator.discard(&work);
+                let _ = self.db.delete_digests_for(DigestKind::Document, &slug);
                 let _ = self.db.delete_document(&slug);
                 return Err(exc);
             }
@@ -850,6 +946,9 @@ impl Pipeline {
         let Some(document) = self.db.get_document(slug)? else {
             return Ok(false);
         };
+        // Remember the digest so a failed delete can restore it: forgetting it
+        // would make the document re-uploadable while it is still in the book.
+        let digest = self.db.digest_of(DigestKind::Document, slug)?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
@@ -860,14 +959,24 @@ impl Pipeline {
                     .join(format!("{slug}.md")),
             );
             self.db.delete_document(slug)?; // summary entries are rebuilt from the DB
+                                            // Deleting the item makes those exact bytes uploadable again.
+            self.db.delete_digests_for(DigestKind::Document, slug)?;
             self.build_and_commit(&work, &format!("delete document {slug}"))
         })();
         if let Err(exc) = result {
             self.coordinator.discard(&work);
-            // Roll back: re-insert the row (best effort — a failing database
-            // cannot roll itself back).
+            // Roll back: re-insert the row and its digest (best effort — a
+            // failing database cannot roll itself back).
             if let Err(rollback) = self.db.insert_document(&document) {
                 tracing::error!("document delete rollback failed: {rollback}");
+            }
+            if let Some(digest) = digest.as_deref() {
+                if let Err(rollback) =
+                    self.db
+                        .record_digest(DigestKind::Document, digest, slug, &document.created_at)
+                {
+                    tracing::error!("document digest rollback failed: {rollback}");
+                }
             }
             return Err(exc);
         }
@@ -1002,6 +1111,14 @@ impl Pipeline {
             }
         }
     }
+}
+
+/// SHA-256 hex digest of an uploaded byte stream, the `content_digests` key.
+fn digest_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn unique_slug(db: &Database, base: &str) -> Result<String, PipelineError> {

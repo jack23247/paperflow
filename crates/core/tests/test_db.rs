@@ -1,7 +1,7 @@
 //! Port of `backend/tests/test_db.py`.
 
 use paperflow_core::db::Database;
-use paperflow_core::models::{DocumentRecord, PaperRecord, WebRecord};
+use paperflow_core::models::{DigestKind, DocumentRecord, PaperRecord, WebRecord};
 
 fn temp_db() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
@@ -222,6 +222,13 @@ fn documents_table_is_additive_for_existing_volumes() {
     db.insert_document(&document("migrated", "2024-02-01T00:00:00Z"))
         .unwrap();
     assert_eq!(db.get_document("migrated").unwrap().unwrap().format, "docx");
+    // ...and so is the additive digest table.
+    db.record_digest(DigestKind::Paper, "abc", "legacy", "2024-02-02T00:00:00Z")
+        .unwrap();
+    assert_eq!(
+        db.find_digest(DigestKind::Paper, "abc").unwrap(),
+        Some("legacy".to_string())
+    );
 }
 
 #[test]

@@ -1021,9 +1021,38 @@ async fn handle_update_document_without_filename_gets_not_supported() {
 }
 
 #[tokio::test]
+async fn handle_update_document_duplicate_uses_the_duplicate_reply() {
+    // The backend keys documents on the digest of the uploaded bytes, so a
+    // byte-identical re-upload answers 409 and gets the duplicate wording
+    // (with a link to the item that is already stored).
+    let tg = doc_fake("files/x.docx", DOC_BYTES);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(
+        409,
+        json!({
+            "detail": "an identical document is already stored as quarterly-deck",
+            "existing": body_201_document(),
+        }),
+    )));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &PdfArgs::new().file_name(Some("deck.pptx")).build(),
+    )
+    .await;
+    assert_eq!(
+        sent_texts(&tg),
+        vec![
+            PROCESSING_DOCUMENT.to_string(),
+            "Already in Paperflow: “Quarterly Deck”.\nRead it: http://reader:8080/documents/quarterly-deck.html"
+                .to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn handle_update_document_failure_reply() {
-    // A non-201 from the document endpoint surfaces the detail (documents
-    // have no duplicate/409 path).
+    // A non-201/409 from the document endpoint surfaces the detail.
     let tg = doc_fake("files/x.docx", DOC_BYTES);
     let pf = FakeTransport::fixed(Ok(RawResponse::json(
         422,

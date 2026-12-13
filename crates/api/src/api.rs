@@ -4,7 +4,8 @@
 //! Required endpoints:
 //!
 //! * ``POST /api/papers/upload`` — process a new paper PDF
-//!   (409 on duplicate DOI, 400 on unreadable PDF, 413 on size overflow).
+//!   (409 on duplicate DOI or byte-identical re-upload, 400 on a non-PDF or
+//!   unreadable PDF, 413 on size overflow).
 //! * ``GET /api/system/status`` — pipeline health, storage usage, build status.
 //!
 //! Small additional endpoints the Web UI needs (library inspector, content
@@ -13,6 +14,9 @@
 //! * ``GET /api/papers`` / ``GET /api/papers/{slug}`` / ``DELETE /api/papers/{slug}``
 //! * ``GET /api/web`` / ``POST /api/web`` / ``GET /api/web/{slug}`` /
 //!   ``DELETE /api/web/{slug}`` — ingest web articles by URL (409 on duplicate URL)
+//! * ``POST /api/documents/upload`` — ingest a Pipeline C document (409 on a
+//!   byte-identical re-upload; *different* bytes with a colliding title still
+//!   get a ``-2`` slug suffix)
 //! * ``POST /api/papers/{slug}/rename`` / ``POST /api/web/{slug}/rename`` — rename
 //!   an item's title (404 unknown slug, 400 empty title); accept JSON or a form
 //!   ``title`` field, since the zero-JS management page posts plain forms.
@@ -32,6 +36,14 @@
 //! in the environment): the management page is served by the reader, a
 //! different origin from the API, so a relative ``Location`` would 404 in the
 //! browser.
+//!
+//! **Failure representation.** Every form-capable endpoint answers a browser
+//! (``Accept`` contains ``text/html``) with a small themed HTML error page that
+//! links back to the management page — and, for a duplicate, to the item that
+//! is already stored — instead of a raw JSON blob. The status code is
+//! unchanged; JSON clients keep the documented ``detail`` body byte for byte.
+//! Read-only and ``DELETE`` endpoints have no form caller and always answer
+//! JSON.
 //!
 //! Bodies are parsed manually (no framework validation layer) so every status
 //! code and ``detail`` string matches the Python contract byte for byte; JSON
@@ -130,6 +142,12 @@ struct DuplicatePaperResponse {
 struct DuplicateWebResponse {
     detail: String,
     existing: WebResponse,
+}
+
+#[derive(Serialize)]
+struct DuplicateDocumentResponse {
+    detail: String,
+    existing: DocumentResponse,
 }
 
 #[derive(Serialize)]
@@ -236,6 +254,111 @@ fn manage_redirect(settings: &Settings) -> Response {
         .into_response()
 }
 
+/// A short human label for an error status, used as the page heading.
+fn status_label(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "Bad request",
+        StatusCode::UNPROCESSABLE_ENTITY => "Unprocessable request",
+        StatusCode::PAYLOAD_TOO_LARGE => "Upload too large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported format",
+        StatusCode::CONFLICT => "Already in the library",
+        StatusCode::NOT_FOUND => "Not found",
+        StatusCode::BAD_GATEWAY => "Converter unavailable",
+        StatusCode::INTERNAL_SERVER_ERROR => "Internal error",
+        _ => "Request failed",
+    }
+}
+
+/// A themed, zero-JS HTML error page for a failed form submission.
+///
+/// The management page posts plain HTML forms, so a failure would otherwise
+/// land the user on a raw JSON blob. This reuses the generated book's
+/// stylesheet and page chrome (``#menu-bar`` / ``#content``, already styled by
+/// ``theme/style.css``) so the page matches the site, and links back to
+/// ``manage.html`` — plus, for a duplicate, to the item that is already stored.
+///
+/// The stylesheet href is absolute (``{reader_url}/theme/style.css``) because
+/// this page is served from the API origin, not from the book root. Rendering
+/// is self-contained on purpose: an error response must not involve the site
+/// generator or touch the committed book tree.
+fn html_error(
+    settings: &Settings,
+    status: StatusCode,
+    message: &str,
+    existing_reader_url: Option<&str>,
+) -> Response {
+    let manage = format!("{}/manage.html", settings.reader_url);
+    let mut body = format!(
+        "<h1>{}</h1>\n<p>{}</p>",
+        status_label(status),
+        crate::sitegen::html_escape(message)
+    );
+    if let Some(existing) = existing_reader_url {
+        body.push_str(&format!(
+            "\n<p>It is already published as <a href=\"{}{}\">that item</a>.</p>",
+            settings.reader_url,
+            crate::sitegen::html_escape(existing)
+        ));
+    }
+    body.push_str(&format!("\n<p><a href=\"{manage}\">Back to Manage</a></p>"));
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n\
+         <title>{} — {}</title>\n\
+         <link rel=\"stylesheet\" href=\"{}/theme/{}\">\n\
+         </head>\n<body>\n<header id=\"menu-bar\">\n  <span class=\"page-label\">\
+           <a class=\"contents-link\" href=\"{manage}\">Manage</a> · {}\
+         </span>\n</header>\n<main id=\"content\">\n<article>\n{body}\n</article>\n</main>\n\
+         </body>\n</html>\n",
+        status_label(status),
+        crate::sitegen::html_escape(&settings.site_title),
+        settings.reader_url,
+        crate::sitegen::STYLE_NAME,
+        status_label(status),
+    );
+    (
+        status,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".to_string(),
+        )],
+        html,
+    )
+        .into_response()
+}
+
+/// The error answer for a form-capable request.
+///
+/// Programmatic clients (curl, the bot) keep the documented JSON ``detail``
+/// body and status code byte for byte; a browser that submitted a management
+/// form (``Accept`` contains ``text/html``) gets the themed HTML page instead,
+/// which is what makes an ingestion failure visible in the management UI.
+fn request_error(
+    headers: &HeaderMap,
+    settings: &Settings,
+    status: StatusCode,
+    message: &str,
+    existing_reader_url: Option<&str>,
+) -> Response {
+    if wants_html(headers) {
+        html_error(settings, status, message, existing_reader_url)
+    } else {
+        detail(status, message)
+    }
+}
+
+/// 500 for an unhandled internal error, readable in both representations.
+fn request_internal_error(headers: &HeaderMap, settings: &Settings) -> Response {
+    request_error(
+        headers,
+        settings,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Internal Server Error",
+        None,
+    )
+}
+
 // --- Request body parsing -------------------------------------------------------
 
 /// Read a ``title`` field from a JSON or form-encoded request body.
@@ -245,19 +368,28 @@ fn manage_redirect(settings: &Settings) -> Response {
 /// REST clients keep using JSON; both encodings are accepted.
 ///
 /// ``Err(response)`` carries the documented 400 (or 500 for a JSON body that
-/// is valid but not an object, which the Python original also 500s on).
-fn title_from_request(content_type: &str, body: &[u8]) -> Result<String, Response> {
+/// is valid but not an object, which the Python original also 500s on), in the
+/// representation the caller asked for.
+fn title_from_request(
+    content_type: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+    settings: &Settings,
+) -> Result<String, Response> {
     if content_type.contains("json") {
         let payload: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
-            detail(
+            request_error(
+                headers,
+                settings,
                 StatusCode::BAD_REQUEST,
                 "expected a form field or a JSON object with 'title'",
+                None,
             )
         })?;
         let value = match &payload {
             serde_json::Value::Object(map) => map.get("title"),
             // Python: `payload.get` on a non-dict raises AttributeError -> 500.
-            _ => return Err(internal_error()),
+            _ => return Err(request_internal_error(headers, settings)),
         };
         let Some(value) = value else {
             return Ok(String::new());
@@ -265,7 +397,13 @@ fn title_from_request(content_type: &str, body: &[u8]) -> Result<String, Respons
         match value {
             serde_json::Value::String(text) => Ok(text.trim().to_string()),
             serde_json::Value::Null => Ok(String::new()),
-            _ => Err(detail(StatusCode::BAD_REQUEST, "title must be a string")),
+            _ => Err(request_error(
+                headers,
+                settings,
+                StatusCode::BAD_REQUEST,
+                "title must be a string",
+                None,
+            )),
         }
     } else {
         // Form path: FormData values are always strings; a missing field (or
@@ -302,10 +440,22 @@ fn validate_article_url(value: &str) -> Result<String, ()> {
 /// The zero-JS management page submits a plain form with a ``url`` field;
 /// REST clients keep sending JSON. Both encodings go through the same
 /// validator, so a non-http(s) URL still fails with 422.
-fn url_from_request(content_type: &str, body: &[u8]) -> Result<String, Response> {
+fn url_from_request(
+    content_type: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+    settings: &Settings,
+) -> Result<String, Response> {
     if content_type.contains("json") {
-        let payload: serde_json::Value = serde_json::from_slice(body)
-            .map_err(|_| detail(StatusCode::UNPROCESSABLE_ENTITY, "malformed JSON body"))?;
+        let payload: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            request_error(
+                headers,
+                settings,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "malformed JSON body",
+                None,
+            )
+        })?;
         let value = match &payload {
             serde_json::Value::Object(map) => map.get("url"),
             _ => None,
@@ -313,16 +463,22 @@ fn url_from_request(content_type: &str, body: &[u8]) -> Result<String, Response>
         let text = match value {
             Some(serde_json::Value::String(text)) => text.clone(),
             _ => {
-                return Err(detail(
+                return Err(request_error(
+                    headers,
+                    settings,
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "url must be an absolute http(s) URL",
+                    None,
                 ))
             }
         };
         validate_article_url(&text).map_err(|_| {
-            detail(
+            request_error(
+                headers,
+                settings,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "url must be an absolute http(s) URL",
+                None,
             )
         })
     } else {
@@ -333,15 +489,21 @@ fn url_from_request(content_type: &str, body: &[u8]) -> Result<String, Response>
             .find(|(key, _)| key == "url")
             .map(|(_, value)| value.clone());
         let Some(text) = value.filter(|v| !v.is_empty()) else {
-            return Err(detail(
+            return Err(request_error(
+                headers,
+                settings,
                 StatusCode::BAD_REQUEST,
                 "expected a form field or a JSON object with 'url'",
+                None,
             ));
         };
         validate_article_url(&text).map_err(|_| {
-            detail(
+            request_error(
+                headers,
+                settings,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "url must be an absolute http(s) URL",
+                None,
             )
         })
     }
@@ -625,13 +787,35 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         .to_string();
     let Some(data) = multipart_upload(&content_type, &body) else {
         // FastAPI's missing-UploadFile contract.
-        return detail(StatusCode::UNPROCESSABLE_ENTITY, "a file field is required");
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a file field is required",
+            None,
+        );
     };
     let max_bytes = state.settings.max_upload_mb.saturating_mul(1024 * 1024) as usize;
     if data.len() > max_bytes {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("upload exceeds {} MB limit", state.settings.max_upload_mb),
+            None,
+        );
+    }
+    // The paper pipeline takes PDFs only, and the management form's `accept`
+    // attribute is advisory (a browser lets the user pick any file). Checking
+    // the magic bytes enforces it for every client without rejecting a real
+    // PDF that happens to carry an odd or missing extension.
+    if !data.starts_with(b"%PDF-") {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "the upload is not a PDF file",
+            None,
         );
     }
 
@@ -639,7 +823,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
     let outcome = tokio::task::spawn_blocking(move || pipeline.process_paper(&data)).await;
     let outcome = match outcome {
         Ok(result) => result,
-        Err(_) => return internal_error(),
+        Err(_) => return request_internal_error(&headers, &state.settings),
     };
     match outcome {
         Ok(outcome) => {
@@ -651,26 +835,66 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                 paper_response(&outcome.paper, outcome.has_summary),
             )
         }
-        Err(PipelineError::DuplicatePaper(existing)) => json(
-            StatusCode::CONFLICT,
-            DuplicatePaperResponse {
-                detail: format!(
-                    "paper with DOI {} is already stored",
-                    if existing.doi.is_empty() {
-                        existing.slug.as_str()
-                    } else {
-                        existing.doi.as_str()
-                    }
-                ),
-                existing: paper_response(&existing, false),
-            },
+        Err(PipelineError::DuplicatePaper(existing)) => {
+            let detail = format!(
+                "paper with DOI {} is already stored",
+                if existing.doi.is_empty() {
+                    existing.slug.as_str()
+                } else {
+                    existing.doi.as_str()
+                }
+            );
+            let reader_url = format!("/papers/{}.html", existing.slug);
+            if wants_html(&headers) {
+                return html_error(
+                    &state.settings,
+                    StatusCode::CONFLICT,
+                    &detail,
+                    Some(&reader_url),
+                );
+            }
+            json(
+                StatusCode::CONFLICT,
+                DuplicatePaperResponse {
+                    detail,
+                    existing: paper_response(&existing, false),
+                },
+            )
+        }
+        Err(PipelineError::DuplicateDigestPaper(existing)) => {
+            let detail = format!("an identical PDF is already stored as {}", existing.slug);
+            let reader_url = format!("/papers/{}.html", existing.slug);
+            if wants_html(&headers) {
+                return html_error(
+                    &state.settings,
+                    StatusCode::CONFLICT,
+                    &detail,
+                    Some(&reader_url),
+                );
+            }
+            json(
+                StatusCode::CONFLICT,
+                DuplicatePaperResponse {
+                    detail,
+                    existing: paper_response(&existing, false),
+                },
+            )
+        }
+        Err(PipelineError::Paper(exc)) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            &exc.to_string(),
+            None,
         ),
-        Err(PipelineError::Paper(exc)) => detail(StatusCode::BAD_REQUEST, &exc.to_string()),
-        Err(PipelineError::Build(exc)) => detail(
+        Err(PipelineError::Build(exc)) => request_error(
+            &headers,
+            &state.settings,
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("site build failed, paper not published: {exc}"),
+            None,
         ),
-        Err(_) => internal_error(),
+        Err(_) => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -696,12 +920,18 @@ async fn rename_paper(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let title = match title_from_request(&content_type, &body) {
+    let title = match title_from_request(&content_type, &body, &headers, &state.settings) {
         Ok(title) => title,
         Err(response) => return response,
     };
     if title.is_empty() {
-        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "title must not be empty",
+            None,
+        );
     }
     let pipeline = state.pipeline;
     let (slug_clone, title_clone) = (slug.clone(), title.clone());
@@ -710,21 +940,36 @@ async fn rename_paper(
     let renamed = match result {
         Ok(Ok(renamed)) => renamed,
         Ok(Err(PipelineError::Build(exc))) => {
-            return detail(
+            return request_error(
+                &headers,
+                &state.settings,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("site build failed, title not changed: {exc}"),
+                None,
             )
         }
-        _ => return internal_error(),
+        _ => return request_internal_error(&headers, &state.settings),
     };
     if !renamed {
-        return detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}"));
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::NOT_FOUND,
+            &format!("paper not found: {slug}"),
+            None,
+        );
     }
     let db = state.db;
     let slug_clone = slug.clone();
     let row = tokio::task::spawn_blocking(move || db.get_paper_with_summary(&slug_clone)).await;
     let Ok(Ok(Some((paper, has_summary)))) = row else {
-        return detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}"));
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::NOT_FOUND,
+            &format!("paper not found: {slug}"),
+            None,
+        );
     };
     if wants_html(&headers) {
         return manage_redirect(&state.settings);
@@ -753,8 +998,14 @@ async fn form_delete_paper(
                 },
             )
         }
-        Ok(Ok(false)) => detail(StatusCode::NOT_FOUND, &format!("paper not found: {slug}")),
-        _ => internal_error(),
+        Ok(Ok(false)) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::NOT_FOUND,
+            &format!("paper not found: {slug}"),
+            None,
+        ),
+        _ => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -784,13 +1035,22 @@ async fn upload_document(
         .to_string();
     let Some((filename, data)) = multipart_upload_named(&content_type, &body) else {
         // FastAPI's missing-UploadFile contract.
-        return detail(StatusCode::UNPROCESSABLE_ENTITY, "a file field is required");
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a file field is required",
+            None,
+        );
     };
     let max_bytes = state.settings.max_upload_mb.saturating_mul(1024 * 1024) as usize;
     if data.len() > max_bytes {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("upload exceeds {} MB limit", state.settings.max_upload_mb),
+            None,
         );
     }
 
@@ -799,7 +1059,7 @@ async fn upload_document(
         tokio::task::spawn_blocking(move || pipeline.process_document(&filename, &data)).await;
     let outcome = match outcome {
         Ok(result) => result,
-        Err(_) => return internal_error(),
+        Err(_) => return request_internal_error(&headers, &state.settings),
     };
     match outcome {
         Ok(outcome) => {
@@ -808,27 +1068,76 @@ async fn upload_document(
             }
             json(StatusCode::CREATED, document_response(&outcome.document))
         }
+        Err(PipelineError::DuplicateDigestDocument(existing)) => {
+            let detail = format!(
+                "an identical document is already stored as {}",
+                existing.slug
+            );
+            let reader_url = format!("/documents/{}.html", existing.slug);
+            if wants_html(&headers) {
+                return html_error(
+                    &state.settings,
+                    StatusCode::CONFLICT,
+                    &detail,
+                    Some(&reader_url),
+                );
+            }
+            json(
+                StatusCode::CONFLICT,
+                DuplicateDocumentResponse {
+                    detail,
+                    existing: document_response(&existing),
+                },
+            )
+        }
         // The pipeline's document errors carry their HTTP semantics
         // (DocumentError): bad upload 400, unsupported format 415, size
         // limit 413, failed conversion 422, sidecar problems 502.
         Err(PipelineError::Document(err)) => match err {
-            DocumentError::BadUpload(message) => detail(StatusCode::BAD_REQUEST, &message),
-            DocumentError::Unsupported(message) => {
-                detail(StatusCode::UNSUPPORTED_MEDIA_TYPE, &message)
-            }
-            DocumentError::TooLarge(message) => detail(StatusCode::PAYLOAD_TOO_LARGE, &message),
-            DocumentError::Conversion(message) => {
-                detail(StatusCode::UNPROCESSABLE_ENTITY, &message)
-            }
-            DocumentError::ConverterUnavailable(message) => {
-                detail(StatusCode::BAD_GATEWAY, &message)
-            }
+            DocumentError::BadUpload(message) => request_error(
+                &headers,
+                &state.settings,
+                StatusCode::BAD_REQUEST,
+                &message,
+                None,
+            ),
+            DocumentError::Unsupported(message) => request_error(
+                &headers,
+                &state.settings,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                &message,
+                None,
+            ),
+            DocumentError::TooLarge(message) => request_error(
+                &headers,
+                &state.settings,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &message,
+                None,
+            ),
+            DocumentError::Conversion(message) => request_error(
+                &headers,
+                &state.settings,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &message,
+                None,
+            ),
+            DocumentError::ConverterUnavailable(message) => request_error(
+                &headers,
+                &state.settings,
+                StatusCode::BAD_GATEWAY,
+                &message,
+                None,
+            ),
         },
-        Err(PipelineError::Build(exc)) => detail(
+        Err(PipelineError::Build(exc)) => request_error(
+            &headers,
+            &state.settings,
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("site build failed, document not published: {exc}"),
+            None,
         ),
-        Err(_) => internal_error(),
+        Err(_) => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -871,12 +1180,18 @@ async fn rename_document(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let title = match title_from_request(&content_type, &body) {
+    let title = match title_from_request(&content_type, &body, &headers, &state.settings) {
         Ok(title) => title,
         Err(response) => return response,
     };
     if title.is_empty() {
-        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "title must not be empty",
+            None,
+        );
     }
     let pipeline = state.pipeline;
     let (slug_clone, title_clone) = (slug.clone(), title.clone());
@@ -886,26 +1201,35 @@ async fn rename_document(
     let renamed = match result {
         Ok(Ok(renamed)) => renamed,
         Ok(Err(PipelineError::Build(exc))) => {
-            return detail(
+            return request_error(
+                &headers,
+                &state.settings,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("site build failed, title not changed: {exc}"),
+                None,
             )
         }
-        _ => return internal_error(),
+        _ => return request_internal_error(&headers, &state.settings),
     };
     if !renamed {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("document not found: {slug}"),
+            None,
         );
     }
     let db = state.db;
     let slug_clone = slug.clone();
     let row = tokio::task::spawn_blocking(move || db.get_document(&slug_clone)).await;
     let Ok(Ok(Some(document))) = row else {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("document not found: {slug}"),
+            None,
         );
     };
     if wants_html(&headers) {
@@ -935,11 +1259,14 @@ async fn form_delete_document(
                 },
             )
         }
-        Ok(Ok(false)) => detail(
+        Ok(Ok(false)) => request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("document not found: {slug}"),
+            None,
         ),
-        _ => internal_error(),
+        _ => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -975,7 +1302,7 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let url = match url_from_request(&content_type, &body) {
+    let url = match url_from_request(&content_type, &body, &headers, &state.settings) {
         Ok(url) => url,
         Err(response) => return response,
     };
@@ -983,7 +1310,7 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
     let outcome = tokio::task::spawn_blocking(move || pipeline.publish_web_article(&url)).await;
     let outcome = match outcome {
         Ok(result) => result,
-        Err(_) => return internal_error(),
+        Err(_) => return request_internal_error(&headers, &state.settings),
     };
     match outcome {
         Ok(outcome) => {
@@ -992,19 +1319,40 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
             }
             json(StatusCode::CREATED, web_response(&outcome.web))
         }
-        Err(PipelineError::DuplicateWeb(existing)) => json(
-            StatusCode::CONFLICT,
-            DuplicateWebResponse {
-                detail: format!("article from {} is already stored", existing.url),
-                existing: web_response(&existing),
-            },
+        Err(PipelineError::DuplicateWeb(existing)) => {
+            let detail = format!("article from {} is already stored", existing.url);
+            let reader_url = format!("/web/{}.html", existing.slug);
+            if wants_html(&headers) {
+                return html_error(
+                    &state.settings,
+                    StatusCode::CONFLICT,
+                    &detail,
+                    Some(&reader_url),
+                );
+            }
+            json(
+                StatusCode::CONFLICT,
+                DuplicateWebResponse {
+                    detail,
+                    existing: web_response(&existing),
+                },
+            )
+        }
+        Err(PipelineError::Web(exc)) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            &exc.to_string(),
+            None,
         ),
-        Err(PipelineError::Web(exc)) => detail(StatusCode::BAD_REQUEST, &exc.to_string()),
-        Err(PipelineError::Build(exc)) => detail(
+        Err(PipelineError::Build(exc)) => request_error(
+            &headers,
+            &state.settings,
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("site build failed, article not published: {exc}"),
+            None,
         ),
-        _ => internal_error(),
+        _ => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -1034,12 +1382,18 @@ async fn rename_web(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let title = match title_from_request(&content_type, &body) {
+    let title = match title_from_request(&content_type, &body, &headers, &state.settings) {
         Ok(title) => title,
         Err(response) => return response,
     };
     if title.is_empty() {
-        return detail(StatusCode::BAD_REQUEST, "title must not be empty");
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "title must not be empty",
+            None,
+        );
     }
     let pipeline = state.pipeline;
     let (slug_clone, title_clone) = (slug.clone(), title.clone());
@@ -1049,26 +1403,35 @@ async fn rename_web(
     let renamed = match result {
         Ok(Ok(renamed)) => renamed,
         Ok(Err(PipelineError::Build(exc))) => {
-            return detail(
+            return request_error(
+                &headers,
+                &state.settings,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("site build failed, title not changed: {exc}"),
+                None,
             )
         }
-        _ => return internal_error(),
+        _ => return request_internal_error(&headers, &state.settings),
     };
     if !renamed {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("web article not found: {slug}"),
+            None,
         );
     }
     let db = state.db;
     let slug_clone = slug.clone();
     let row = tokio::task::spawn_blocking(move || db.get_web(&slug_clone)).await;
     let Ok(Ok(Some(web))) = row else {
-        return detail(
+        return request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("web article not found: {slug}"),
+            None,
         );
     };
     if wants_html(&headers) {
@@ -1099,11 +1462,14 @@ async fn form_delete_web(
                 },
             )
         }
-        Ok(Ok(false)) => detail(
+        Ok(Ok(false)) => request_error(
+            &headers,
+            &state.settings,
             StatusCode::NOT_FOUND,
             &format!("web article not found: {slug}"),
+            None,
         ),
-        _ => internal_error(),
+        _ => request_internal_error(&headers, &state.settings),
     }
 }
 
@@ -1134,7 +1500,54 @@ async fn system_status(State(state): State<AppState>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    /// A hermetic settings value for the error-representation helpers: the
+    /// unit tests only exercise parsing and rendering, never the environment.
+    fn unit_settings() -> Settings {
+        Settings {
+            site_title: "Test".to_string(),
+            tz: "UTC".to_string(),
+            openai_base_url: String::new(),
+            openai_api_key: String::new(),
+            openai_model: String::new(),
+            enable_summarization: Some(false),
+            enable_md_cleanup: Some(false),
+            enable_meta_repair: Some(false),
+            data_dir: PathBuf::from("/tmp/paperflow-unit/data"),
+            static_dir: PathBuf::from("/tmp/paperflow-unit/static"),
+            api_host: "127.0.0.1".to_string(),
+            api_port: 8000,
+            max_upload_mb: 50,
+            reader_url: "http://reader:8080".to_string(),
+            converter_url: "http://converter:8000".to_string(),
+        }
+    }
+
+    /// A JSON-client request (no ``Accept: text/html``).
+    fn json_headers() -> HeaderMap {
+        HeaderMap::new()
+    }
+
+    /// A browser form submission (``Accept`` carries ``text/html``).
+    fn browser_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::ACCEPT,
+            "text/html,application/xhtml+xml".parse().unwrap(),
+        );
+        headers
+    }
+
+    /// The response body as text.
+    async fn body_text(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body is readable");
+        String::from_utf8(bytes.to_vec()).expect("body is UTF-8")
+    }
 
     #[test]
     fn boundary_extraction() {
@@ -1187,25 +1600,102 @@ mod tests {
 
     #[test]
     fn title_form_parsing() {
+        let headers = json_headers();
+        let settings = unit_settings();
         // Form path: last value wins, whitespace trimmed.
         let body = b"title=First&title=Second";
         assert_eq!(
-            title_from_request("application/x-www-form-urlencoded", body).unwrap(),
+            title_from_request(
+                "application/x-www-form-urlencoded",
+                body,
+                &headers,
+                &settings
+            )
+            .unwrap(),
             "Second"
         );
         // Missing field -> empty (-> "title must not be empty" upstream).
         assert_eq!(
-            title_from_request("application/x-www-form-urlencoded", b"other=1").unwrap(),
+            title_from_request(
+                "application/x-www-form-urlencoded",
+                b"other=1",
+                &headers,
+                &settings
+            )
+            .unwrap(),
             ""
         );
         // JSON path.
         assert_eq!(
-            title_from_request("application/json", br#"{"title": " New "}"#).unwrap(),
+            title_from_request(
+                "application/json",
+                br#"{"title": " New "}"#,
+                &headers,
+                &settings
+            )
+            .unwrap(),
             "New"
         );
         // Non-string JSON title -> 400.
-        assert!(title_from_request("application/json", br#"{"title": 42}"#).is_err());
+        assert!(
+            title_from_request("application/json", br#"{"title": 42}"#, &headers, &settings)
+                .is_err()
+        );
         // Malformed JSON -> 400.
-        assert!(title_from_request("application/json", b"{").is_err());
+        assert!(title_from_request("application/json", b"{", &headers, &settings).is_err());
+    }
+
+    #[tokio::test]
+    async fn error_pages_are_html_for_browsers_and_json_for_clients() {
+        let settings = unit_settings();
+        let browser = browser_headers();
+
+        // A browser gets the themed page, still carrying the real status.
+        let response = request_error(
+            &browser,
+            &settings,
+            StatusCode::CONFLICT,
+            "an identical PDF is already stored as my-paper",
+            Some("/papers/my-paper.html"),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = body_text(response).await;
+        assert!(html.contains("Already in the library"));
+        assert!(html.contains("an identical PDF is already stored as my-paper"));
+        assert!(html.contains("http://reader:8080/papers/my-paper.html"));
+        assert!(html.contains("http://reader:8080/manage.html"));
+        assert!(html.contains("http://reader:8080/theme/style.css"));
+        // The page reuses the book's chrome, so it is styled without new CSS.
+        assert!(html.contains("<main id=\"content\">"));
+        assert!(html.contains("<header id=\"menu-bar\">"));
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.ends_with("</html>\n"));
+
+        // A JSON client keeps the documented detail body.
+        let response = request_error(
+            &json_headers(),
+            &settings,
+            StatusCode::CONFLICT,
+            "an identical PDF is already stored as my-paper",
+            Some("/papers/my-paper.html"),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_text(response).await;
+        assert!(body.starts_with('{'));
+        assert!(body.contains("\"detail\""));
+    }
+
+    #[tokio::test]
+    async fn error_pages_escape_the_message() {
+        let settings = unit_settings();
+        let response = html_error(
+            &settings,
+            StatusCode::BAD_REQUEST,
+            "could not read <script>alert(1)</script>",
+            None,
+        );
+        let body = body_text(response).await;
+        assert!(!body.contains("<script>"));
+        assert!(body.contains("&lt;script&gt;"));
     }
 }
