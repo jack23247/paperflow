@@ -1384,3 +1384,144 @@ async fn form_delete_unknown_404() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// --- AI switches ----------------------------------------------------------------
+//
+// The management page posts a hidden "off" for every pass plus, when a box is
+// ticked, the checkbox's "on" after it. These cover both shapes of that
+// submission, the JSON form, and what actually reaches the database.
+
+#[tokio::test]
+async fn ai_status_lists_every_pass() {
+    let (_temp, api) = setup(None);
+    let (status, _headers, body) =
+        send(&api.router, empty_request(Method::GET, "/api/system/ai")).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    // An array, not a map: a client (the Telegram bot's inline keyboard) renders
+    // the passes in this order and needs the label to show next to each switch.
+    let passes = value.get("passes").unwrap().as_array().unwrap();
+    let keys: Vec<&str> = passes
+        .iter()
+        .map(|pass| pass.get("key").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["summarization", "md_cleanup", "meta_repair"]);
+    for pass in passes {
+        let label = pass.get("label").unwrap().as_str().unwrap();
+        assert!(!label.is_empty(), "pass has no label");
+        assert!(pass.get("enabled").unwrap().is_boolean());
+        assert!(pass.get("chosen").unwrap().is_boolean());
+    }
+}
+
+#[tokio::test]
+async fn ai_form_post_stores_an_unticked_pass() {
+    let (_temp, api) = setup(None);
+    // What the page posts when every box is left unticked: only the hidden
+    // fields, because a browser omits unchecked checkboxes.
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            "/api/system/ai",
+            &[
+                ("summarization", "off"),
+                ("md_cleanup", "off"),
+                ("meta_repair", "off"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for key in ["summarization", "md_cleanup", "meta_repair"] {
+        assert_eq!(
+            api.db.ai_pass_enabled(key).unwrap(),
+            Some(false),
+            "{key} should be stored off"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ai_form_post_reads_the_last_value_for_a_key() {
+    let (_temp, api) = setup(None);
+    // A ticked box posts the hidden "off" *and* the checkbox "on"; the handler
+    // must take the later one, or ticking would never stick.
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            "/api/system/ai",
+            &[
+                ("summarization", "off"),
+                ("summarization", "on"),
+                ("md_cleanup", "off"),
+                ("meta_repair", "off"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api.db.ai_pass_enabled("summarization").unwrap(), Some(true));
+    assert_eq!(api.db.ai_pass_enabled("md_cleanup").unwrap(), Some(false));
+}
+
+#[tokio::test]
+async fn ai_form_post_from_a_browser_redirects_back() {
+    let (_temp, api) = setup(None);
+    let (status, headers, _body) = send(
+        &api.router,
+        form_request_with_html("/api/system/ai", &[("summarization", "off")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers[header::LOCATION],
+        format!("{}/manage.html", api.settings.reader_url)
+    );
+}
+
+#[tokio::test]
+async fn ai_json_post_updates_only_the_passes_it_names() {
+    let (_temp, api) = setup(None);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/system/ai")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"md_cleanup": false}).to_string()))
+        .unwrap();
+    let (status, _headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api.db.ai_pass_enabled("md_cleanup").unwrap(), Some(false));
+    // An unnamed pass is left alone rather than switched off.
+    assert_eq!(api.db.ai_pass_enabled("summarization").unwrap(), None);
+}
+
+#[tokio::test]
+async fn ai_post_ignores_unknown_passes_and_rejects_bad_input() {
+    let (_temp, api) = setup(None);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/system/ai")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"nonsense": true}).to_string()))
+        .unwrap();
+    let (status, _headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/system/ai")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"summarization": "yes"}).to_string()))
+        .unwrap();
+    let (status, _headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/system/ai")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("[1,2,3]"))
+        .unwrap();
+    let (status, _headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

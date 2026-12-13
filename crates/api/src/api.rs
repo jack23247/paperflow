@@ -7,6 +7,10 @@
 //!   (409 on duplicate DOI or byte-identical re-upload, 400 on a non-PDF or
 //!   unreadable PDF, 413 on size overflow).
 //! * ``GET /api/system/status`` — pipeline health, storage usage, build status.
+//! * ``GET /api/system/ai`` — the LLM passes and whether the endpoint answers.
+//! * ``POST /api/system/ai`` — store the management page's AI tickboxes and
+//!   rebuild, so ``manage.html`` shows the state that was just saved. A pass
+//!   absent from the body is left alone.
 //!
 //! Small additional endpoints the Web UI needs (library inspector, content
 //! deletion, web-article ingestion):
@@ -60,9 +64,10 @@ use axum::routing::{get, post};
 use axum::Router;
 use paperflow_core::config::Settings;
 use paperflow_core::db::Database;
-use paperflow_core::models::{BuildRecord, DocumentRecord, PaperRecord, WebRecord};
+use paperflow_core::models::{AiPass, BuildRecord, DocumentRecord, PaperRecord, WebRecord};
 use serde::Serialize;
 
+use crate::ai::AiPanel;
 use crate::converter::ConverterClient;
 use crate::orchestrator::{DocumentError, Pipeline, PipelineError, WebFetcher};
 use crate::site_coord::{BookCoordinator, BuildError};
@@ -726,6 +731,7 @@ pub fn create_app(
         .route("/api/web/{slug}/delete", post(form_delete_web))
         .route("/health", get(health))
         .route("/api/system/status", get(system_status))
+        .route("/api/system/ai", get(get_ai).post(post_ai))
         .layer(DefaultBodyLimit::disable())
         .with_state(state);
 
@@ -1496,6 +1502,175 @@ async fn system_status(State(state): State<AppState>) -> Response {
             static_dir_bytes: report.static_dir_bytes,
         },
     )
+}
+
+// --- AI switches ----------------------------------------------------------------
+
+#[derive(Serialize)]
+struct AiPassResponse {
+    /// The key a client posts back to switch this pass.
+    key: &'static str,
+    /// The name a client shows the operator next to the switch.
+    label: &'static str,
+    enabled: bool,
+    /// Whether the operator chose this from the management page. `false` means
+    /// the environment default is still in force.
+    chosen: bool,
+}
+
+#[derive(Serialize)]
+struct AiStatusResponse {
+    /// Whether an endpoint is configured at all.
+    configured: bool,
+    /// Whether the configured endpoint answered a recent probe.
+    reachable: bool,
+    model: String,
+    /// Every pass, in display order.
+    passes: Vec<AiPassResponse>,
+}
+
+fn ai_status_response(panel: &AiPanel) -> AiStatusResponse {
+    AiStatusResponse {
+        configured: panel.configured,
+        reachable: panel.reachable,
+        model: panel.model.clone(),
+        passes: panel
+            .passes
+            .iter()
+            .map(|state| AiPassResponse {
+                key: state.pass.as_str(),
+                label: state.pass.label(),
+                enabled: state.enabled,
+                chosen: state.chosen,
+            })
+            .collect(),
+    }
+}
+
+/// `GET /api/system/ai` — the LLM passes and whether the endpoint answers.
+///
+/// `reachable` is probed, not assumed: an endpoint that cannot be reached is
+/// indistinguishable from a missing summary at ingestion time, because every
+/// LLM failure is fail-soft.
+async fn get_ai(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let pipeline = state.pipeline;
+    let panel = tokio::task::spawn_blocking(move || pipeline.ai().panel()).await;
+    let Ok(panel) = panel else {
+        return request_internal_error(&headers, &state.settings);
+    };
+    json(StatusCode::OK, ai_status_response(&panel))
+}
+
+/// Read the requested switches out of a request body.
+///
+/// The management page posts a form; API clients post JSON. A pass absent from
+/// the body is left alone, so a client can change one switch without restating
+/// the others.
+fn ai_updates_from_request(
+    content_type: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+    settings: &Settings,
+) -> Result<Vec<(AiPass, bool)>, Response> {
+    if content_type.contains("json") {
+        let payload: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            request_error(
+                headers,
+                settings,
+                StatusCode::BAD_REQUEST,
+                "expected a JSON object",
+                None,
+            )
+        })?;
+        let serde_json::Value::Object(map) = payload else {
+            return Err(request_error(
+                headers,
+                settings,
+                StatusCode::BAD_REQUEST,
+                "expected a JSON object of pass names to booleans",
+                None,
+            ));
+        };
+        let mut updates = Vec::new();
+        for (key, value) in map {
+            // Unknown keys are ignored: a client may post a superset.
+            let Some(pass) = AiPass::from_key(&key) else {
+                continue;
+            };
+            match value {
+                serde_json::Value::Bool(flag) => updates.push((pass, flag)),
+                _ => {
+                    return Err(request_error(
+                        headers,
+                        settings,
+                        StatusCode::BAD_REQUEST,
+                        "each AI pass must be a boolean",
+                        None,
+                    ))
+                }
+            }
+        }
+        Ok(updates)
+    } else {
+        let pairs = crate::web_fetch::parse_urlencoded_form(body);
+        let mut updates = Vec::new();
+        for pass in AiPass::ALL {
+            // Last value wins. The page posts a hidden "off" for every pass and,
+            // when a box is ticked, the checkbox's "on" after it; browsers omit
+            // unchecked checkboxes, so an unticked pass posts only "off".
+            let Some((_, value)) = pairs.iter().rev().find(|(key, _)| key == pass.as_str()) else {
+                continue;
+            };
+            updates.push((pass, value == "on"));
+        }
+        Ok(updates)
+    }
+}
+
+/// `POST /api/system/ai` — store the tickboxes and rebuild the page.
+async fn post_ai(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let updates = match ai_updates_from_request(&content_type, &body, &headers, &state.settings) {
+        Ok(updates) => updates,
+        Err(response) => return response,
+    };
+    let pipeline = Arc::clone(&state.pipeline);
+    let result = tokio::task::spawn_blocking(move || {
+        for (pass, enabled) in &updates {
+            pipeline
+                .ai()
+                .set(*pass, *enabled)
+                .map_err(|exc| format!("could not store {pass:?}: {exc}"))?;
+        }
+        // Reachability may have changed while the switches were off; measure
+        // again so the rebuilt page is not drawn from a stale probe.
+        pipeline.ai().invalidate_probe();
+        pipeline
+            .rebuild_for_settings("AI settings changed")
+            .map_err(|exc| exc.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            let panel = state.pipeline.ai().panel();
+            json(StatusCode::OK, ai_status_response(&panel))
+        }
+        Ok(Err(message)) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &message,
+            None,
+        ),
+        Err(_) => request_internal_error(&headers, &state.settings),
+    }
 }
 
 #[cfg(test)]

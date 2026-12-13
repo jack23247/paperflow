@@ -86,6 +86,17 @@ CREATE TABLE IF NOT EXISTS content_digests (
     created_at TEXT NOT NULL,
     PRIMARY KEY (kind, sha256)
 );
+
+-- Additive (runtime AI toggles): the management page switches each LLM pass on
+-- or off without a restart. A row exists only once the operator has touched
+-- that switch; a missing row means "fall back to the environment default", so
+-- an instance that never opens the page behaves exactly as before. Existing
+-- volumes gain the table on next open. No extra index: the primary key is the
+-- only lookup.
+CREATE TABLE IF NOT EXISTS ai_settings (
+    pass TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL
+);
 "#;
 
 /// Thread-safe wrapper around a single SQLite connection.
@@ -407,6 +418,34 @@ impl Database {
         Ok(())
     }
 
+    // --- AI passes -----------------------------------------------------------------
+
+    /// The operator's stored preference for one AI pass, or `None` when they
+    /// have never touched it (the caller then falls back to the environment
+    /// default). `pass` is one of [`crate::models::AiPass::as_str`].
+    pub fn ai_pass_enabled(&self, pass: &str) -> Result<Option<bool>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT enabled FROM ai_settings WHERE pass = ?1",
+                params![pass],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|value| value != 0))
+    }
+
+    /// Record the operator's preference for one AI pass, replacing any earlier
+    /// choice.
+    pub fn set_ai_pass(&self, pass: &str, enabled: bool) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO ai_settings (pass, enabled) VALUES (?1, ?2) \
+             ON CONFLICT(pass) DO UPDATE SET enabled = excluded.enabled",
+            params![pass, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
     // --- Builds --------------------------------------------------------------------
 
     pub fn insert_build(
@@ -501,7 +540,7 @@ mod tests {
         db.lock()
             .execute_batch(
                 "DROP TABLE papers; DROP TABLE web_articles; DROP TABLE documents; \
-                 DROP TABLE content_digests; DROP TABLE builds;",
+                 DROP TABLE content_digests; DROP TABLE ai_settings; DROP TABLE builds;",
             )
             .unwrap();
 
@@ -526,6 +565,14 @@ mod tests {
         ));
         assert!(matches!(
             db.digest_of(DigestKind::Document, "x"),
+            Err(DbError::Sql(_))
+        ));
+        assert!(matches!(
+            db.ai_pass_enabled("summarization"),
+            Err(DbError::Sql(_))
+        ));
+        assert!(matches!(
+            db.set_ai_pass("summarization", true),
             Err(DbError::Sql(_))
         ));
         assert!(matches!(db.last_build(), Err(DbError::Sql(_))));

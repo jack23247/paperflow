@@ -86,4 +86,41 @@ impl PaperflowClient {
             .await?;
         Ok((resp.status, json_body(&resp.body)))
     }
+
+    /// Read the AI panel (`GET /api/system/ai`): whether a model is configured,
+    /// whether it is answering, and the state of every pass.
+    pub async fn ai_status(&self) -> Result<(u16, Value), BotError> {
+        let resp = self
+            .transport
+            .request(HttpRequest {
+                method: HttpMethod::Get,
+                url: format!("{}/api/system/ai", self.api_url),
+                content_type: None,
+                body: Vec::new(),
+                timeout: None,
+            })
+            .await?;
+        Ok((resp.status, json_body(&resp.body)))
+    }
+
+    /// Switch one AI pass (`POST /api/system/ai`, JSON form).
+    ///
+    /// A pass the body does not name is left alone, so this changes exactly one
+    /// switch. The backend stores the choice and rebuilds the site before
+    /// answering, and its reply carries the refreshed panel — no second read is
+    /// needed to redraw the message.
+    pub async fn set_ai_pass(&self, key: &str, enabled: bool) -> Result<(u16, Value), BotError> {
+        let resp = self
+            .transport
+            .request(HttpRequest {
+                method: HttpMethod::Post,
+                url: format!("{}/api/system/ai", self.api_url),
+                content_type: Some("application/json".to_string()),
+                body: serde_json::to_vec(&json!({ key: enabled })).unwrap_or_default(),
+                // The rebuild runs before the reply, so this is not a quick call.
+                timeout: Some(LONG_REQUEST_TIMEOUT),
+            })
+            .await?;
+        Ok((resp.status, json_body(&resp.body)))
+    }
 }

@@ -11,15 +11,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use common::{
-    handle, poll, sent_text, sent_texts, update, CancellingSleep, FakeTransport, NoSleep, PdfArgs,
-    RecordingSleep, Script,
+    callback, handle, poll, sent_text, sent_texts, update, CancellingSleep, FakeTransport, NoSleep,
+    PdfArgs, RecordingSleep, Script,
 };
 use paperflow_bot::{
     paper_failure_reply, paper_success_reply, park, reader_link, success_reply, BotError,
-    BotSettings, HttpMethod, RawResponse, TelegramApi, CANNOT_REACH, DENIED, HINT,
-    LONG_REQUEST_TIMEOUT, NOT_SUPPORTED, PARK_INTERVAL, POLL_TIMEOUT, PROCESSING_DOCUMENT,
-    PROCESSING_PDF, PROCESSING_URL, TELEGRAM_FILE_ERROR, TELEGRAM_MAX_DOWNLOAD_BYTES, TOO_LARGE,
-    USAGE,
+    BotSettings, HttpMethod, RawResponse, TelegramApi, AI_COMMAND, AI_NOT_CONFIGURED, CANNOT_REACH,
+    DENIED, HINT, LONG_REQUEST_TIMEOUT, NOT_SUPPORTED, PARK_INTERVAL, POLL_TIMEOUT,
+    PROCESSING_DOCUMENT, PROCESSING_PDF, PROCESSING_URL, TELEGRAM_FILE_ERROR,
+    TELEGRAM_MAX_DOWNLOAD_BYTES, TOO_LARGE, USAGE,
 };
 use serde_json::{json, Value};
 
@@ -689,6 +689,345 @@ async fn handle_update_ignores_non_int_chat_id() {
     handle(&settings(), tg.clone(), pf.clone(), &update).await;
     assert!(tg.sent("sendMessage").is_empty());
     assert!(pf.all().is_empty());
+}
+
+// ------------------------------------------------------------------- AI panel
+
+/// A panel body as `GET /api/system/ai` answers it: three passes, the first
+/// chosen by the operator and on, the other two still following `.env` and off.
+fn ai_body() -> Value {
+    json!({
+        "configured": true,
+        "reachable": true,
+        "model": "gpt-4o-mini",
+        "passes": [
+            {"key": "summarization", "label": "Summarize papers", "enabled": true, "chosen": true},
+            {"key": "md_cleanup", "label": "Clean up extracted Markdown", "enabled": false, "chosen": false},
+            {"key": "meta_repair", "label": "Repair weak metadata", "enabled": false, "chosen": false},
+        ],
+    })
+}
+
+/// Settings with an allowlist that excludes the test sender (id 1).
+fn restricted_settings() -> BotSettings {
+    BotSettings {
+        allowed_user_ids: [999i64].into_iter().collect(),
+        ..settings()
+    }
+}
+
+/// The `inline_keyboard` rows of the single `sendMessage` payload.
+fn sent_rows(tg: &FakeTransport) -> Value {
+    let messages = tg.sent("sendMessage");
+    assert_eq!(messages.len(), 1, "expected exactly one sendMessage");
+    messages[0].json()["reply_markup"]["inline_keyboard"].clone()
+}
+
+#[tokio::test]
+async fn ai_command_sends_one_button_per_pass() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &update(json!(AI_COMMAND)).build(),
+    )
+    .await;
+
+    // The panel is read from the backend, not assumed.
+    let reads = pf.all();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].method, HttpMethod::Get);
+    assert!(reads[0].url.ends_with("/api/system/ai"));
+
+    let rows = sent_rows(&tg);
+    let texts: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "✅ Summarize papers",
+            "⬜ Clean up extracted Markdown (env)",
+            "⬜ Repair weak metadata (env)",
+        ]
+    );
+    // A button carries the state it would set, so a press is an absolute write.
+    let data: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0]["callback_data"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        data,
+        [
+            "ai:summarization:off",
+            "ai:md_cleanup:on",
+            "ai:meta_repair:on",
+        ]
+    );
+    let text = sent_text(&tg);
+    assert!(
+        text.contains("gpt-4o-mini"),
+        "panel names the model: {text}"
+    );
+    assert!(
+        text.contains(".env default"),
+        "panel explains (env): {text}"
+    );
+}
+
+#[tokio::test]
+async fn ai_command_explains_instead_of_showing_switches_when_the_model_is_down() {
+    let mut body = ai_body();
+    body["reachable"] = json!(false);
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, body)));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &update(json!(AI_COMMAND)).build(),
+    )
+    .await;
+
+    // No keyboard at all: a switch that cannot do anything is worse than none.
+    let messages = tg.sent("sendMessage");
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].json().get("reply_markup").is_none());
+    let payload = messages[0].json();
+    let text = payload["text"].as_str().unwrap();
+    assert!(text.contains("not reachable"), "{text}");
+    assert!(text.contains("gpt-4o-mini"), "{text}");
+}
+
+#[tokio::test]
+async fn ai_command_says_so_when_no_model_is_configured() {
+    let mut body = ai_body();
+    body["configured"] = json!(false);
+    body["reachable"] = json!(false);
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, body)));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &update(json!(AI_COMMAND)).build(),
+    )
+    .await;
+
+    let messages = tg.sent("sendMessage");
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].json().get("reply_markup").is_none());
+    assert_eq!(
+        messages[0].json()["text"].as_str().unwrap(),
+        AI_NOT_CONFIGURED
+    );
+}
+
+#[tokio::test]
+async fn ai_command_reports_an_unreachable_backend() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Err(BotError::Transport("down".to_string())));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &update(json!(AI_COMMAND)).build(),
+    )
+    .await;
+    assert_eq!(sent_text(&tg), CANNOT_REACH);
+}
+
+#[tokio::test]
+async fn ai_command_reports_a_backend_that_did_not_understand() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(
+        500,
+        json!({"detail": "database is locked"}),
+    )));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &update(json!(AI_COMMAND)).build(),
+    )
+    .await;
+    assert_eq!(
+        sent_text(&tg),
+        "Paperflow could not update the AI settings: database is locked"
+    );
+}
+
+#[tokio::test]
+async fn ai_callback_posts_the_pressed_state_and_redraws_the_panel() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:md_cleanup:on").build(),
+    )
+    .await;
+
+    // The spinner is stopped before the (slow) rebuild starts.
+    let answers = tg.sent("answerCallbackQuery");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].json()["callback_query_id"], json!("cq1"));
+
+    // Exactly one pass is posted, and the backend is told to rebuild.
+    let writes = pf.sent("ai");
+    assert_eq!(writes.len(), 1, "one backend write expected");
+    assert_eq!(writes[0].method, HttpMethod::Post);
+    assert_eq!(
+        writes[0].content_type.as_deref(),
+        Some("application/json"),
+        "the backend only takes the JSON form for a single pass"
+    );
+    assert_eq!(writes[0].json(), json!({"md_cleanup": true}));
+
+    // The panel message is redrawn in place rather than replaced.
+    let edits = tg.sent("editMessageText");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].json()["chat_id"], json!(7));
+    assert_eq!(edits[0].json()["message_id"], json!(500));
+    assert!(edits[0].json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("gpt-4o-mini"));
+    assert!(
+        edits[0].json()["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 3
+    );
+}
+
+#[tokio::test]
+async fn ai_callback_turns_a_pass_off_with_the_same_round_trip() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:summarization:off").build(),
+    )
+    .await;
+    assert_eq!(pf.sent("ai")[0].json(), json!({"summarization": false}));
+    assert_eq!(tg.sent("editMessageText").len(), 1);
+}
+
+#[tokio::test]
+async fn ai_callback_from_a_non_allowlisted_user_is_denied() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &restricted_settings(),
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:md_cleanup:on").build(),
+    )
+    .await;
+
+    // A forwarded panel is not a control surface for an outsider.
+    assert!(pf.all().is_empty(), "no backend write for a denied press");
+    let answers = tg.sent("answerCallbackQuery");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].json()["text"], json!(DENIED));
+    assert!(tg.sent("editMessageText").is_empty());
+}
+
+#[tokio::test]
+async fn ai_callback_with_foreign_data_is_ignored() {
+    // A button from some other bot, or a stale keyboard: acknowledge it so the
+    // spinner stops, but change nothing.
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    for data in ["something:else", "ai:md_cleanup:maybe", "ai::on"] {
+        let tg = FakeTransport::scripted(vec![]);
+        handle(&settings(), tg.clone(), pf.clone(), &callback(data).build()).await;
+        assert_eq!(tg.sent("answerCallbackQuery").len(), 1, "data={data:?}");
+        assert!(tg.sent("editMessageText").is_empty(), "data={data:?}");
+        assert!(pf.all().is_empty(), "data={data:?}");
+    }
+}
+
+#[tokio::test]
+async fn ai_callback_matches_the_username_allowlist() {
+    let s = BotSettings {
+        allowed_user_ids: HashSet::from([1]),
+        allowed_usernames: HashSet::from(["matt_i_aa".to_string()]),
+        ..settings()
+    };
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &s,
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:md_cleanup:on")
+            .sender(Some(999))
+            .username("Matt_I_AA")
+            .build(),
+    )
+    .await;
+    // The ID is not allowlisted, but the username is, so the press counts.
+    assert_eq!(pf.sent("ai").len(), 1);
+    assert_eq!(tg.sent("editMessageText").len(), 1);
+}
+
+#[tokio::test]
+async fn ai_callback_edits_the_message_it_came_from() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(200, ai_body())));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:meta_repair:on")
+            .chat(42)
+            .message(77)
+            .query_id("cq9")
+            .build(),
+    )
+    .await;
+
+    let answers = tg.sent("answerCallbackQuery");
+    assert_eq!(answers[0].json()["callback_query_id"], json!("cq9"));
+    let edits = tg.sent("editMessageText");
+    assert_eq!(edits[0].json()["chat_id"], json!(42));
+    assert_eq!(edits[0].json()["message_id"], json!(77));
+    assert_eq!(pf.sent("ai")[0].json(), json!({"meta_repair": true}));
+}
+
+#[tokio::test]
+async fn ai_callback_reports_a_rejected_write() {
+    let tg = FakeTransport::scripted(vec![]);
+    let pf = FakeTransport::fixed(Ok(RawResponse::json(
+        400,
+        json!({"detail": "each AI pass must be a boolean"}),
+    )));
+    handle(
+        &settings(),
+        tg.clone(),
+        pf.clone(),
+        &callback("ai:md_cleanup:on").build(),
+    )
+    .await;
+
+    // The acknowledgment is already spent, so the failure arrives as a message.
+    assert_eq!(tg.sent("editMessageText").len(), 0);
+    assert_eq!(
+        sent_text(&tg),
+        "Paperflow could not update the AI settings: each AI pass must be a boolean"
+    );
 }
 
 // ---------------------------------------------------------- PDF documents

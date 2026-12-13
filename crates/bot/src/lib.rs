@@ -12,12 +12,16 @@
 //!   C); the same size limit applies. Anything else is refused.
 //! * Each ingestion is acknowledged first, then the bot replies with the
 //!   outcome, including the reader link.
+//! * `/ai` opens the AI panel: a message with one inline-keyboard button per
+//!   LLM pass, posted to `POST /api/system/ai` and redrawn in place. Buttons
+//!   appear only while the configured model is answering.
 //! * Honors an optional allowlist of user IDs and/or @usernames; an empty
 //!   allowlist allows anyone.
 //!
 //! The bot is an independent deployable: it shares no volume, database, or
 //! code with the backend — HTTP only.
 
+mod ai;
 mod config;
 mod error;
 mod handler;
@@ -27,6 +31,7 @@ mod replies;
 mod telegram;
 mod transport;
 
+pub use ai::{AiPanel, AiPassState, AI_COMMAND, AI_NOT_CONFIGURED, AI_UNREADABLE};
 pub use config::{
     load_bot_settings, parse_allowed_user_ids, parse_allowed_usernames, BotSettings,
     DEFAULT_PAPERFLOW_API_URL, DEFAULT_READER_URL, DEFAULT_TELEGRAM_API_BASE,

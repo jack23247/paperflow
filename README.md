@@ -140,6 +140,32 @@ form post (`Accept: text/html`) with a themed error page reusing the book's
 stylesheet, while keeping the documented status code. Programmatic clients keep
 the JSON `detail` body unchanged.
 
+### AI features
+
+When `OPENAI_BASE_URL` is set, the management page gains an **AI features**
+section with a tickbox per pass: summarization, Markdown cleanup and metadata
+repair. Saving rebuilds the site, so the page shows the state that was stored,
+and a switch applies from the next ingestion — pages already published keep what
+they were built with.
+
+The tickboxes only appear while the configured model is answering. Reachability
+is probed (`GET {OPENAI_BASE_URL}/models`, cached for a minute) rather than
+assumed, because every LLM failure is fail-soft: an endpoint that cannot be
+reached looks exactly like a paper that simply got no summary. When a model *is*
+configured but not answering, the section says so instead of offering switches
+that would silently do nothing.
+
+A pass you have never toggled reports `(environment default)`, so a surprising
+tick can be traced back to `.env`. Choices are stored in the database and
+survive a restart; an instance that never opens the page keeps behaving exactly
+as the environment describes.
+
+The same state is available to clients as `GET /api/system/ai`, which lists the
+passes in display order with their labels, and `POST /api/system/ai` accepts
+either the page's form or a JSON object of pass names to booleans
+(`{"md_cleanup": false}`); a pass it does not mention is left alone. Its reply
+carries the refreshed panel, so a client can redraw itself without a second read.
+
 > **Upgrade note.** Upload digests are recorded from the moment this behaviour
 > ships. Original PDFs and documents are not retained, so items ingested
 > *before* the upgrade have no recorded digest and a byte-identical re-upload
@@ -151,6 +177,17 @@ The optional bot accepts PDFs, supported documents and article links, forwards
 them to the corresponding API endpoints and replies with the reader link.
 Telegram uploads are capped at 20 MB. Configure the token and optional user
 allowlist in `.env`. The bot publishes no ports.
+
+The bot offers the same AI switches as the management page, from `/ai`. Telegram
+has no forms, so the panel is a message with an inline button per pass showing
+its current state; pressing one stores the opposite state and redraws the message
+in place. The buttons obey the same rule as the page's tickboxes — they appear
+only while the configured model is answering, and the panel explains instead when
+it is not. A pass you have never switched reports `(env)`, meaning the `.env`
+default is still in force.
+
+The allowlist covers button presses as well as messages: a forwarded panel is not
+a control surface for someone who may not talk to the bot.
 
 ### API reference
 
@@ -168,6 +205,8 @@ allowlist in `.env`. The bot publishes no ports.
 | GET | `/api/web` | List articles |
 | DELETE | `/api/web/{slug}` | Delete article |
 | GET | `/api/system/status` | Pipeline health, storage and build status |
+| GET | `/api/system/ai` | The LLM passes and whether the endpoint answers |
+| POST | `/api/system/ai` | Store the AI tickboxes and rebuild |
 | GET | `/health` | Liveness probe (no database access) |
 
 ```bash
@@ -187,8 +226,10 @@ See `.env.example` for the full annotated list.
 |---|---|---|
 | `TZ` | `UTC` | IANA timezone for logs and startup diagnostics |
 | `SITE_TITLE` | `Paperflow` | Reader title and hub name |
-| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Optional OpenAI-compatible summarization endpoint, key and model |
-| `ENABLE_SUMMARIZATION` | empty (auto) | `true`/`false`; auto enables when `OPENAI_BASE_URL` is set |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Optional OpenAI-compatible endpoint, key and model. Must be reachable **from the backend container**, not just from the host |
+| `ENABLE_SUMMARIZATION` | empty (auto) | `true`/`false`; auto enables when `OPENAI_BASE_URL` is set. Initial value only — the management page can override it |
+| `ENABLE_MD_CLEANUP` | empty (auto) | `true`/`false`; strips PDF page furniture from the extracted Markdown. Initial value only |
+| `ENABLE_META_REPAIR` | empty (auto) | `true`/`false`; asks the model to fill weak metadata. Initial value only |
 | `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Host ports; the backend binds to `127.0.0.1` only, the reader is the only published port |
 | `MAX_UPLOAD_MB` | `50` | Paper and document upload limit |
 | `TELEGRAM_BOT_TOKEN` | empty | Bot token; empty disables bot |
@@ -214,6 +255,13 @@ exclusively through the reader's `/api/` proxy, where this authentication
 applies. For authenticated API requests use
 `curl -u '<user>:<password>' http://localhost:8080/api/...`. Never commit
 real credentials.
+
+`OPENAI_BASE_URL` is resolved **inside the backend container**, so a hostname
+that only the host can resolve will not work there. Docker's resolver does not
+inherit a host VPN or Tailscale resolver, which makes a MagicDNS name a common
+failure: the endpoint answers on the host and every call from the container
+fails. The management page's AI section reports this as "not reachable" rather
+than leaving it invisible.
 
 ## Persistence and maintenance
 

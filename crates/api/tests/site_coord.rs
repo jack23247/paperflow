@@ -140,7 +140,7 @@ fn stage_copies_tree_and_build_commits() {
     // Staging must not have touched the live tree.
     assert!(!settings.static_dir.join("book").exists());
 
-    coord.build(&work).unwrap();
+    coord.build(&work, None).unwrap();
     assert!(work.join("static").join("book").is_dir());
 
     // Add a new page in the staged src after the build, then commit.
@@ -181,7 +181,7 @@ fn failed_build_raises_and_leaves_live_tree_untouched() {
     let work = coord.stage().unwrap();
     // Delete the staged SUMMARY.md so the generator must fail.
     fs::remove_file(work.join("static").join("src").join("SUMMARY.md")).unwrap();
-    let err = coord.build(&work).unwrap_err();
+    let err = coord.build(&work, None).unwrap_err();
     assert!(
         err.0.contains("site generation failed"),
         "unexpected error: {}",

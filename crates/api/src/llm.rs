@@ -60,6 +60,11 @@ impl ChatTransport for ReqwestTransport {
     }
 }
 
+/// The model used when `OPENAI_MODEL` is unset. Shared with
+/// [`crate::ai`] so the management page reports the model that would really be
+/// called rather than a copy of the fallback.
+pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
 /// Client for `POST {base_url}/chat/completions`.
 pub struct LlmClient {
     base_url: String,
@@ -80,7 +85,7 @@ impl LlmClient {
             base_url: settings.openai_base_url.trim_end_matches('/').to_string(),
             api_key: settings.openai_api_key.clone(),
             model: if settings.openai_model.is_empty() {
-                "gpt-4o-mini".to_string()
+                DEFAULT_MODEL.to_string()
             } else {
                 settings.openai_model.clone()
             },
@@ -96,16 +101,27 @@ impl LlmClient {
         &self.model
     }
 
-    fn endpoint(&self) -> String {
+    /// The API root, normalized: a bare ``host[:port]`` gains the conventional
+    /// ``/v1`` so operators can point at a plain server address.
+    fn root(&self) -> String {
         let mut base = self.base_url.clone();
-        // Normalize bare host[:port] URLs to the conventional /v1 root.
         let has_path = reqwest::Url::parse(&base)
             .map(|url| !url.path().trim_matches('/').is_empty())
             .unwrap_or(false);
         if !has_path {
             base.push_str("/v1");
         }
-        format!("{base}/chat/completions")
+        base
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.root())
+    }
+
+    /// The OpenAI-compatible model-list URL. Used to probe reachability without
+    /// spending tokens on a completion (see [`crate::ai`]).
+    pub fn models_url(&self) -> String {
+        format!("{}/models", self.root())
     }
 
     /// POST one chat-completions payload. `Err` covers every transport,

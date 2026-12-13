@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use paperflow_core::config::Settings;
 use thiserror::Error;
 
+use crate::ai::AiPanel;
 use crate::sitegen::{SiteGenerator, TOC_PAGE};
 
 pub const PAPERS_START: &str = "<!-- managed:papers:start -->";
@@ -181,9 +182,16 @@ impl BookCoordinator {
     // --- build & commit -------------------------------------------------------------
 
     /// Run the in-process site generator on the staged tree; returns a log line.
-    pub fn build(&self, work: &Path) -> Result<String, BuildError> {
+    ///
+    /// ``ai`` is the panel rendered into ``manage.html``; ``None`` renders no AI
+    /// section, which is what a build with no configured model produces.
+    pub fn build(&self, work: &Path, ai: Option<&AiPanel>) -> Result<String, BuildError> {
         let staged = work.join("static");
-        let pages = SiteGenerator::new()
+        let generator = match ai {
+            Some(panel) => SiteGenerator::new().with_ai(panel.clone()),
+            None => SiteGenerator::new(),
+        };
+        let pages = generator
             .build_book(&staged, &self.settings.site_title)
             .map_err(|exc| BuildError::msg(format!("site generation failed: {exc}")))?;
         tracing::info!("site build ok in {staged:?}; {pages} page(s) rendered");

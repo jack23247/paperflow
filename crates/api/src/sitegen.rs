@@ -28,6 +28,8 @@ use comrak::Options;
 use regex::Regex;
 use thiserror::Error;
 
+use crate::ai::AiPanel;
+
 pub const SUMMARY_FILENAME: &str = "SUMMARY.md";
 pub const TOC_PAGE: &str = "toc.html";
 pub const STYLE_NAME: &str = "style.css";
@@ -69,9 +71,20 @@ pub struct TocSection {
 #[derive(Default)]
 pub struct SiteGenerator {
     options: Options<'static>,
+    /// The AI section for ``manage.html``. ``None`` (the default) renders no
+    /// section, which is what an instance without a configured model gets.
+    ai: Option<AiPanel>,
 }
 
 impl SiteGenerator {
+    /// Attach the AI panel rendered into ``manage.html``.
+    ///
+    /// A builder rather than a ``build_book`` parameter so the many callers that
+    /// only render content pages stay unchanged.
+    pub fn with_ai(mut self, panel: AiPanel) -> Self {
+        self.ai = Some(panel);
+        self
+    }
     /// The generator with the Markdown options the project relies on:
     /// CommonMark plus GFM tables (the metadata tables are pipe tables and
     /// must render as <table> elements, not raw text). Strikethrough and
@@ -88,7 +101,7 @@ impl SiteGenerator {
         {
             options.render.r#unsafe = true;
         }
-        Self { options }
+        Self { options, ai: None }
     }
 
     /// Render every SUMMARY page plus ``toc.html`` and ``manage.html`` into
@@ -285,13 +298,24 @@ impl SiteGenerator {
     /// proxies ``/api/`` to the backend on the internal network. Success
     /// answers with 303 back to the absolute ``{reader_url}/manage.html``.
     pub fn render_manage(&self, sections: &[TocSection], site_title: &str) -> String {
+        let mut paper = vec![
+            "\n<section class=\"manage-group\">".to_string(),
+            "<h2>Upload a PDF paper</h2>".to_string(),
+            "<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" accept=\".pdf,application/pdf\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>".to_string(),
+        ];
+        if let Some(sub) = self.render_ai_section() {
+            paper.push(sub);
+        }
+        paper.push("</section>".to_string());
         let mut parts: Vec<String> = vec![
             "<main id=\"content\">".to_string(),
             "<h1>Manage</h1>".to_string(),
-            "\n<section class=\"manage-group\">\n<h2>Upload a PDF paper</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" accept=\".pdf,application/pdf\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
+            paper.join("\n"),
+        ];
+        parts.extend([
             "\n<section class=\"manage-group\">\n<h2>Upload a document</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/documents/upload\">\n  <input type=\"file\" name=\"file\" accept=\".docx,.pptx,.xlsx,.epub,.md,.txt\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
             "\n<section class=\"manage-group\">\n<h2>Ingest a web article</h2>\n<form method=\"post\" action=\"/api/web\">\n  <input type=\"url\" name=\"url\" placeholder=\"https://…\" required>\n  <input type=\"submit\" value=\"Ingest\">\n</form>\n</section>".to_string(),
-        ];
+        ]);
         for section in sections {
             let mut items: Vec<String> = section
                 .entries
@@ -328,6 +352,57 @@ impl SiteGenerator {
         // rel_prefix empty since it lives at the book root); the <h1> in the
         // body is fine here because only the hub suppresses one.
         self.render_page("Manage", &body, site_title, "", false)
+    }
+
+    /// The AI subheading inside the paper-upload group, or `None` when there is
+    /// nothing to say.
+    ///
+    /// It is a subheading rather than a group of its own because every pass acts
+    /// on the paper pipeline. Tickboxes are offered only while the configured
+    /// model is answering. A switch that cannot do anything is worse than no
+    /// switch, and an instance with no model configured has no AI features to
+    /// show at all. When a model *is* configured but not answering the
+    /// subheading explains instead: that failure is otherwise invisible, because
+    /// every LLM error is fail-soft and the paper still publishes — just without
+    /// a summary.
+    fn render_ai_section(&self) -> Option<String> {
+        let panel = self.ai.as_ref()?;
+        if !panel.configured {
+            return None;
+        }
+        let mut out = vec!["<h3>AI features</h3>".to_string()];
+        if !panel.reachable {
+            out.push(format!(
+                "<p><strong>The configured model is not reachable.</strong> \
+                 Ingestion carries on and papers publish without an AI summary until \
+                 <code>{}</code> answers again.</p>",
+                html_escape(&panel.model)
+            ));
+            return Some(out.join("\n"));
+        }
+        out.push("<form method=\"post\" action=\"/api/system/ai\">".to_string());
+        for state in &panel.passes {
+            let key = state.pass.as_str();
+            let checked = if state.enabled { " checked" } else { "" };
+            // The hidden field precedes the tickbox so that leaving a box
+            // unticked still posts: browsers omit unchecked checkboxes, and the
+            // handler reads the last value sent for a key.
+            out.push(format!(
+                "<p><input type=\"hidden\" name=\"{key}\" value=\"off\">\n\
+                 <label><input type=\"checkbox\" name=\"{key}\" value=\"on\"{checked}> \
+                 {}</label>{}<br><small>{}</small></p>",
+                html_escape(state.pass.label()),
+                if state.chosen {
+                    String::new()
+                } else {
+                    " <small>(environment default)</small>".to_string()
+                },
+                html_escape(state.pass.help()),
+            ));
+        }
+        out.push("<p><input type=\"submit\" value=\"Save AI settings\"></p>".to_string());
+        out.push("</form>".to_string());
+        Some(out.join("\n"))
     }
 
     fn copy_theme(&self, theme_dir: &Path, book_dir: &Path) -> Result<(), GenerationError> {
@@ -435,6 +510,128 @@ fn entry_re() -> &'static Regex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::ai::{AiPanel, AiPassState};
+    use paperflow_core::models::AiPass;
+
+    /// A panel with every pass on, for the rendering tests.
+    fn ai_panel(configured: bool, reachable: bool) -> AiPanel {
+        AiPanel {
+            configured,
+            reachable,
+            model: "test-model".to_string(),
+            passes: AiPass::ALL
+                .into_iter()
+                .map(|pass| AiPassState {
+                    pass,
+                    enabled: true,
+                    chosen: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn manage_offers_a_switch_per_pass_while_the_model_answers() {
+        let html = SiteGenerator::new()
+            .with_ai(ai_panel(true, true))
+            .render_manage(&[], "Test");
+        assert!(html.contains("<h3>AI features</h3>"));
+        assert!(html.contains("action=\"/api/system/ai\""));
+        for pass in AiPass::ALL {
+            let key = pass.as_str();
+            // The hidden field must precede the tickbox: a browser omits an
+            // unchecked checkbox, so the hidden "off" is what makes unticking
+            // post at all.
+            let hidden = format!("<input type=\"hidden\" name=\"{key}\" value=\"off\">");
+            let box_ = format!(
+                "<input type=\"checkbox\" name=\"{key}\" value=\"on\" checked> {}",
+                pass.label()
+            );
+            assert!(html.contains(&hidden), "missing hidden field for {key}");
+            assert!(html.contains(&box_), "missing tickbox for {key}");
+            assert!(
+                html.find(&hidden).unwrap() < html.find(&box_).unwrap(),
+                "the hidden field must come first for {key}"
+            );
+            assert!(
+                html.contains(&html_escape(pass.help())),
+                "missing help for {key}"
+            );
+        }
+        // Nothing chosen yet, so every switch reports the environment default.
+        assert_eq!(html.matches("(environment default)").count(), 3);
+    }
+
+    #[test]
+    fn manage_explains_rather_than_offering_switches_that_do_nothing() {
+        let html = SiteGenerator::new()
+            .with_ai(ai_panel(true, false))
+            .render_manage(&[], "Test");
+        assert!(html.contains("<h3>AI features</h3>"));
+        assert!(html.contains("not reachable"));
+        assert!(html.contains("test-model"));
+        // No form, no tickboxes: there is nothing to switch.
+        assert!(!html.contains("/api/system/ai"));
+        assert!(!html.contains("type=\"checkbox\""));
+    }
+
+    #[test]
+    fn manage_has_no_ai_section_without_a_configured_model() {
+        assert!(!SiteGenerator::new()
+            .render_manage(&[], "Test")
+            .contains("AI features"));
+        assert!(!SiteGenerator::new()
+            .with_ai(ai_panel(false, false))
+            .render_manage(&[], "Test")
+            .contains("AI features"));
+    }
+
+    #[test]
+    fn manage_marks_a_pass_the_operator_chosen() {
+        let mut panel = ai_panel(true, true);
+        panel.passes[0].chosen = true;
+        let html = SiteGenerator::new()
+            .with_ai(panel)
+            .render_manage(&[], "Test");
+        // One chosen, two still on their environment default.
+        assert_eq!(html.matches("(environment default)").count(), 2);
+    }
+
+    #[test]
+    fn manage_escapes_the_model_name() {
+        // The reachable panel no longer names the model; the unreachable one
+        // still does, and that is the escape that matters.
+        let mut panel = ai_panel(true, false);
+        panel.model = "<script>alert(1)</script>".to_string();
+        let html = SiteGenerator::new()
+            .with_ai(panel)
+            .render_manage(&[], "Test");
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn manage_nests_the_ai_switches_inside_the_paper_upload_group() {
+        let html = SiteGenerator::new()
+            .with_ai(ai_panel(true, true))
+            .render_manage(&[], "Test");
+        let at = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let paper = at("<h2>Upload a PDF paper</h2>");
+        let ai = at("<h3>AI features</h3>");
+        // A subheading, so the group must close after the switches and before
+        // the next one opens.
+        let paper_close = paper
+            + html[paper..]
+                .find("</section>")
+                .unwrap_or_else(|| panic!("the paper group never closes"));
+        assert!(paper < ai, "the switches follow the paper upload");
+        assert!(ai < paper_close, "the switches sit inside the paper group");
+        assert!(paper_close < at("<h2>Upload a document</h2>"));
+    }
 
     #[test]
     fn html_escape_matches_python() {

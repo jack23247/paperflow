@@ -13,7 +13,8 @@ use crate::paperflow::PaperflowClient;
 
 pub const USAGE: &str = "Send me a link to a web article (https://...), a PDF paper, or a \
 document (.docx, .pptx, .xlsx, .epub, .md, .txt) and I will add it to Paperflow. Files must be \
-20 MB or smaller. I will reply with the reader link once it is ingested.";
+20 MB or smaller. I will reply with the reader link once it is ingested. Send /ai to turn the AI \
+features on or off.";
 /// Python: `HINT = "I could not find ..." + USAGE` (a const expression is
 /// not possible with a const suffix, hence the lazy static).
 pub static HINT: LazyLock<String> = LazyLock::new(|| {

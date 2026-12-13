@@ -23,6 +23,68 @@ impl DigestKind {
     }
 }
 
+/// An optional LLM pass over ingested content, switchable at runtime from the
+/// management page. The key is what the `ai_settings` table stores and what the
+/// management form posts, so the two agree by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiPass {
+    /// Pipeline A: prepend a generated summary to a paper's page.
+    Summarization,
+    /// Pipeline A: ask the model to strip PDF page furniture from the body.
+    MarkdownCleanup,
+    /// Pipeline A: fill metadata the extraction heuristics left weak.
+    MetadataRepair,
+}
+
+impl AiPass {
+    /// Every pass, in the order the management page lists them.
+    pub const ALL: [Self; 3] = [
+        Self::Summarization,
+        Self::MarkdownCleanup,
+        Self::MetadataRepair,
+    ];
+
+    /// The value stored in `ai_settings.pass` and posted by the form field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summarization => "summarization",
+            Self::MarkdownCleanup => "md_cleanup",
+            Self::MetadataRepair => "meta_repair",
+        }
+    }
+
+    /// The label the management page shows next to the tickbox.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Summarization => "Summarize papers",
+            Self::MarkdownCleanup => "Clean up extracted Markdown",
+            Self::MetadataRepair => "Repair weak metadata",
+        }
+    }
+
+    /// What the pass does, shown as help text under the tickbox.
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Summarization => {
+                "Prepend a generated summary of key takeaways and conclusions to a paper's page."
+            }
+            Self::MarkdownCleanup => {
+                "Ask the model to remove page headers, footers and page numbers from the \
+                 extracted text."
+            }
+            Self::MetadataRepair => {
+                "Ask the model to fill in a title, authors, year, venue or DOI the PDF itself \
+                 did not yield."
+            }
+        }
+    }
+
+    /// The pass named by `key`, for form and JSON input.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|pass| pass.as_str() == key)
+    }
+}
+
 /// A processed paper published in the book.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaperRecord {

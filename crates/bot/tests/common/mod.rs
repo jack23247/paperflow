@@ -322,6 +322,88 @@ pub fn pdf() -> Value {
     PdfArgs::new().build()
 }
 
+/// Builder for inline-keyboard callback updates.
+///
+/// Defaults mirror [`update`]: chat 7, sender id 1, no username. The message
+/// being edited is chat 7 / message 500 unless overridden.
+pub struct CallbackBuilder {
+    data: String,
+    chat_id: i64,
+    message_id: i64,
+    sender: Option<i64>,
+    username: Option<String>,
+    query_id: String,
+}
+
+/// Start building a callback-query update carrying `data`.
+pub fn callback(data: &str) -> CallbackBuilder {
+    CallbackBuilder {
+        data: data.to_string(),
+        chat_id: 7,
+        message_id: 500,
+        sender: Some(1),
+        username: None,
+        query_id: "cq1".to_string(),
+    }
+}
+
+impl CallbackBuilder {
+    /// `None` removes the sender id (and the whole `from` when no username).
+    pub fn sender(mut self, sender: Option<i64>) -> Self {
+        self.sender = sender;
+        self
+    }
+
+    pub fn username(mut self, username: &str) -> Self {
+        self.username = Some(username.to_string());
+        self
+    }
+
+    /// The chat the pressed button lives in.
+    pub fn chat(mut self, chat_id: i64) -> Self {
+        self.chat_id = chat_id;
+        self
+    }
+
+    /// The message carrying the keyboard.
+    pub fn message(mut self, message_id: i64) -> Self {
+        self.message_id = message_id;
+        self
+    }
+
+    /// Telegram's id for this press, echoed back by `answerCallbackQuery`.
+    pub fn query_id(mut self, query_id: &str) -> Self {
+        self.query_id = query_id.to_string();
+        self
+    }
+
+    pub fn build(self) -> Value {
+        let msg = json!({
+            "chat": { "id": self.chat_id },
+            "message_id": self.message_id,
+        });
+        let mut frm = json!({});
+        let mut identified = false;
+        if let Some(sender) = self.sender {
+            frm["id"] = json!(sender);
+            identified = true;
+        }
+        if let Some(username) = &self.username {
+            frm["username"] = json!(username);
+            identified = true;
+        }
+        let mut callback_query = json!({
+            "id": self.query_id,
+            "data": self.data,
+            "message": msg,
+        });
+        if identified {
+            callback_query["from"] = frm;
+        }
+        json!({ "update_id": 1, "callback_query": callback_query })
+    }
+}
+
 // --- Harness helpers -------------------------------------------------------------
 
 /// Run `handle_update` with fake Telegram + Paperflow transports (the Python

@@ -24,12 +24,14 @@ use std::sync::{Arc, Mutex};
 use paperflow_core::config::Settings;
 use paperflow_core::db::Database;
 use paperflow_core::models::{
-    BuildRecord, DigestKind, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord, WebRecord,
+    AiPass, BuildRecord, DigestKind, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord,
+    WebRecord,
 };
 use paperflow_core::text::{head, slugify};
 use paperflow_core::timeutil::utc_now_iso;
 use sha2::{Digest, Sha256};
 
+use crate::ai::AiState;
 use crate::converter::{ConverterClient, ConverterError};
 use crate::documents::{
     build_document_markdown, document_title, extension_of, is_document_extension, is_native,
@@ -231,6 +233,9 @@ pub struct Pipeline {
     lock: Mutex<()>,
     web_fetcher: Arc<dyn WebFetcher>,
     converter: Arc<ConverterClient>,
+    /// Runtime state of the optional LLM passes: which are switched on, and
+    /// whether the configured endpoint is answering.
+    ai: AiState,
     summarizer: Option<Summarizer>,
     cleaner: Option<Arc<dyn Cleaner>>,
     repairer: Option<Arc<dyn Repairer>>,
@@ -246,25 +251,29 @@ impl Pipeline {
         coordinator: BookCoordinator,
         converter: Arc<ConverterClient>,
     ) -> Result<Self, PipelineError> {
-        let summarizer = settings
-            .summarization_enabled()
-            .then(|| Summarizer::new(&settings));
-        let cleaner = settings
-            .md_cleanup_enabled()
-            .then(|| Arc::new(MarkdownCleaner::new(&settings)) as Arc<dyn Cleaner>);
-        let repairer = settings
-            .meta_repair_enabled()
-            .then(|| Arc::new(MetadataRepairer::new(&settings)) as Arc<dyn Repairer>);
-        Ok(Self::with_components(
+        // The components are built whenever an endpoint is configured, *not*
+        // when a pass happens to be on: the management page can switch a pass on
+        // at runtime, and a component that was never built could not run. Which
+        // passes actually run is decided per ingestion by `ai.enabled`.
+        let configured = !settings.openai_base_url.trim().is_empty();
+        let summarizer = configured.then(|| Summarizer::new(&settings));
+        let cleaner =
+            configured.then(|| Arc::new(MarkdownCleaner::new(&settings)) as Arc<dyn Cleaner>);
+        let repairer =
+            configured.then(|| Arc::new(MetadataRepairer::new(&settings)) as Arc<dyn Repairer>);
+        let ai = AiState::new(settings.clone(), Arc::clone(&db));
+        Ok(Self {
             settings,
             db,
             coordinator,
-            Arc::new(RealFetcher),
+            lock: Mutex::new(()),
+            web_fetcher: Arc::new(RealFetcher),
             converter,
+            ai,
             summarizer,
             cleaner,
             repairer,
-        ))
+        })
     }
 
     /// Pipeline with injectable components (tests pass a [`WebFetcher`] stub
@@ -283,6 +292,9 @@ impl Pipeline {
         cleaner: Option<Arc<dyn Cleaner>>,
         repairer: Option<Arc<dyn Repairer>>,
     ) -> Self {
+        // Injected components are taken at face value: the caller has decided
+        // they exist and should run, so no pass is gated off here.
+        let ai = AiState::for_injected_components(settings.clone(), Arc::clone(&db));
         Self {
             settings,
             db,
@@ -290,6 +302,7 @@ impl Pipeline {
             lock: Mutex::new(()),
             web_fetcher,
             converter,
+            ai,
             summarizer,
             cleaner,
             repairer,
@@ -297,6 +310,17 @@ impl Pipeline {
     }
 
     // --- read-only state ----------------------------------------------------------
+
+    /// The runtime state of the optional LLM passes, for the management page
+    /// and `GET /api/system/ai`.
+    pub fn ai(&self) -> &AiState {
+        &self.ai
+    }
+
+    /// Whether `pass` runs on the next ingestion.
+    fn pass_enabled(&self, pass: AiPass) -> bool {
+        self.ai.enabled(pass)
+    }
 
     /// True while any processing job holds the processing lock.
     pub fn processing(&self) -> bool {
@@ -469,13 +493,16 @@ impl Pipeline {
         //    heuristic values can only ever be improved, never degraded. The
         //    repaired metadata must feed every later step — in particular the
         //    DOI dedup, so a recovered DOI can still trigger a 409.
-        if let Some(repairer) = &self.repairer {
-            match repairer.repair(&doc.first_page_text(), &doc.raw_info(), &meta) {
-                Some(repaired) => meta = repaired,
-                None => {
-                    if self.settings.meta_repair_enabled() && !weak_fields(&meta).is_empty() {
+        if self.pass_enabled(AiPass::MetadataRepair) {
+            if let Some(repairer) = &self.repairer {
+                match repairer.repair(&doc.first_page_text(), &doc.raw_info(), &meta) {
+                    Some(repaired) => meta = repaired,
+                    // `repair` also returns None when there was nothing weak to
+                    // fix, so only warn when fields are still missing.
+                    None if !weak_fields(&meta).is_empty() => {
                         tracing::warn!("Paper {} published with unrepaired metadata", meta.title);
                     }
+                    None => {}
                 }
             }
         }
@@ -490,21 +517,25 @@ impl Pipeline {
 
         // 4. Optional LLM summary (may be slow; still outside the lock).
         let mut summary: Option<String> = None;
-        if let Some(summarizer) = &self.summarizer {
-            summary = summarizer.summarize(&meta.title, &all_text);
-            if summary.is_none() && self.settings.summarization_enabled() {
-                tracing::warn!("Paper {base_slug} published without summary");
+        if self.pass_enabled(AiPass::Summarization) {
+            if let Some(summarizer) = &self.summarizer {
+                summary = summarizer.summarize(&meta.title, &all_text);
+                if summary.is_none() {
+                    tracing::warn!("Paper {base_slug} published without summary");
+                }
             }
         }
 
         // 5. Optional LLM cleanup of the extracted Markdown body (may be
         //    slow; still outside the lock). A failed or suspicious reply
         //    keeps the raw body, so cleanup can never lose or alter content.
-        if let Some(cleaner) = &self.cleaner {
-            if let Some(cleaned) = cleaner.clean(&body_markdown) {
-                body_markdown = cleaned;
-            } else if self.settings.md_cleanup_enabled() {
-                tracing::warn!("Paper {base_slug} published with raw Markdown");
+        if self.pass_enabled(AiPass::MarkdownCleanup) {
+            if let Some(cleaner) = &self.cleaner {
+                if let Some(cleaned) = cleaner.clean(&body_markdown) {
+                    body_markdown = cleaned;
+                } else {
+                    tracing::warn!("Paper {base_slug} published with raw Markdown");
+                }
             }
         }
 
@@ -1022,6 +1053,16 @@ impl Pipeline {
 
     // --- internals -----------------------------------------------------------------
 
+    /// Rebuild the book after a settings change.
+    ///
+    /// `manage.html` is a build artifact, so the AI tickboxes only show their
+    /// new state once the book has been regenerated.
+    pub fn rebuild_for_settings(&self, note: &str) -> Result<(), PipelineError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.coordinator.stage()?;
+        self.build_and_commit(&work, note)
+    }
+
     /// Refresh SUMMARY managed sections, run the site generator, swap the book in.
     ///
     /// The build is recorded in the database in both the success and error
@@ -1090,7 +1131,9 @@ impl Pipeline {
         )?;
         let started = utc_now_iso();
         let outcome = (|| -> Result<(), BuildError> {
-            self.coordinator.build(work)?;
+            // The AI panel is snapshotted here so manage.html reflects the
+            // switches as they are now; the probe behind it is cached.
+            self.coordinator.build(work, Some(&self.ai.panel()))?;
             self.coordinator.commit(work)
         })();
         match outcome {

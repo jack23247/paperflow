@@ -112,6 +112,64 @@ impl TelegramApi {
         }
     }
 
+    /// Send a chat message carrying an inline keyboard, returning the sent
+    /// message (the caller needs its `message_id` to edit it later).
+    ///
+    /// `rows` is the `inline_keyboard` array: one entry per visual row, each a
+    /// list of button objects.
+    pub async fn send_message_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        rows: &Value,
+    ) -> Result<Value, BotError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": { "inline_keyboard": rows },
+        });
+        self.call("sendMessage", payload).await
+    }
+
+    /// Replace the text and keyboard of a message the bot sent.
+    ///
+    /// An empty `rows` clears the keyboard, which is how a panel that stopped
+    /// being switchable takes its buttons away.
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        rows: &Value,
+    ) -> Result<(), BotError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "reply_markup": { "inline_keyboard": rows },
+        });
+        self.call("editMessageText", payload).await.map(|_| ())
+    }
+
+    /// Acknowledge an inline-keyboard press, stopping its loading spinner.
+    ///
+    /// `text` is optional and shows as a brief notice to the user; Telegram
+    /// caps it at 200 characters.
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: &str,
+    ) -> Result<(), BotError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("callback_query_id".to_string(), json!(callback_query_id));
+        if !text.is_empty() {
+            payload.insert("text".to_string(), json!(text));
+        }
+        self.call("answerCallbackQuery", Value::Object(payload))
+            .await
+            .map(|_| ())
+    }
+
     /// Return the `file_path` for a Bot API file reference.
     pub async fn get_file(&self, file_id: &str) -> Result<String, BotError> {
         let result = self.call("getFile", json!({ "file_id": file_id })).await?;

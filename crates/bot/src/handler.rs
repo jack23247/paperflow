@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::ai;
 use crate::config::BotSettings;
 use crate::error::BotError;
 use crate::paperflow::PaperflowClient;
@@ -17,6 +18,55 @@ use crate::replies::{
     PROCESSING_DOCUMENT, PROCESSING_PDF, PROCESSING_URL, TELEGRAM_FILE_ERROR, TOO_LARGE, USAGE,
 };
 use crate::telegram::TelegramApi;
+
+/// Whether `sender` passes the allowlist. An empty allowlist (neither IDs nor
+/// usernames configured) allows anyone; otherwise a sender must match on ID or
+/// on @username.
+fn allowed(settings: &BotSettings, sender: Option<&Value>) -> bool {
+    if settings.allowed_user_ids.is_empty() && settings.allowed_usernames.is_empty() {
+        return true;
+    }
+    let id_ok = sender
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_i64)
+        .is_some_and(|id| settings.allowed_user_ids.contains(&id));
+    let name_ok = sender
+        .and_then(|s| s.get("username"))
+        .and_then(Value::as_str)
+        .is_some_and(|name| settings.allowed_usernames.contains(&name.to_lowercase()));
+    id_ok || name_ok
+}
+
+/// The `from` object of a callback query, if present.
+fn callback_sender(callback: &Value) -> Option<&Value> {
+    callback.get("from").filter(|v| v.is_object())
+}
+
+/// Handle an inline-keyboard press on an AI panel.
+///
+/// The allowlist applies here too: a button is only as trustworthy as the
+/// message carrying it, and a forwarded panel must not become a control surface
+/// for someone who is not allowed to talk to the bot.
+async fn handle_callback(
+    settings: &BotSettings,
+    api: &TelegramApi,
+    paperflow: &PaperflowClient,
+    callback: &Value,
+) -> Result<(), BotError> {
+    if !allowed(settings, callback_sender(callback)) {
+        tracing::warn!(
+            "callback from non-allowlisted user {:?} denied",
+            callback_sender(callback).and_then(|s| s.get("id"))
+        );
+        // Acknowledge so the button spinner stops; the notice says why nothing
+        // happened.
+        if let Some(query_id) = callback.get("id").and_then(Value::as_str) {
+            api.answer_callback_query(query_id, DENIED).await?;
+        }
+        return Ok(());
+    }
+    ai::apply_switch(settings, api, paperflow, callback).await
+}
 
 /// Document extensions routed to `POST /api/documents/upload` (the backend's
 /// Pipeline C allowlist, minus PDFs which belong to the paper pipeline).
@@ -209,15 +259,19 @@ async fn process_office_document(
     Ok(())
 }
 
-/// Process one Telegram update (user messages with text and/or a document).
+/// Process one Telegram update (user messages with text and/or a document, or
+/// an inline-keyboard press).
 pub async fn handle_update(
     settings: &BotSettings,
     api: &TelegramApi,
     paperflow: &PaperflowClient,
     update: &Value,
 ) -> Result<(), BotError> {
+    if let Some(callback) = update.get("callback_query").filter(|v| v.is_object()) {
+        return handle_callback(settings, api, paperflow, callback).await;
+    }
     let Some(msg) = update.get("message").filter(|v| v.is_object()) else {
-        return Ok(()); // edited messages, channel posts, callbacks, ...
+        return Ok(()); // edited messages, channel posts, ...
     };
     let Some(chat) = msg.get("chat").filter(|v| v.is_object()) else {
         return Ok(());
@@ -230,17 +284,12 @@ pub async fn handle_update(
     let sender_username = sender
         .and_then(|s| s.get("username"))
         .and_then(Value::as_str);
-    if !settings.allowed_user_ids.is_empty() || !settings.allowed_usernames.is_empty() {
-        let id_ok = sender_id.is_some_and(|id| settings.allowed_user_ids.contains(&id));
-        let name_ok = sender_username
-            .is_some_and(|name| settings.allowed_usernames.contains(&name.to_lowercase()));
-        if !id_ok && !name_ok {
-            tracing::warn!(
-                "message from non-allowlisted user id={sender_id:?} username={sender_username:?} denied"
-            );
-            api.send_message(chat_id, DENIED).await?;
-            return Ok(());
-        }
+    if !allowed(settings, sender) {
+        tracing::warn!(
+            "message from non-allowlisted user id={sender_id:?} username={sender_username:?} denied"
+        );
+        api.send_message(chat_id, DENIED).await?;
+        return Ok(());
     }
     let text = msg.get("text").and_then(Value::as_str);
     if let Some(text) = text {
@@ -249,6 +298,9 @@ pub async fn handle_update(
         if lowered == "/start" || lowered == "/help" {
             api.send_message(chat_id, USAGE).await?;
             return Ok(());
+        }
+        if lowered == ai::AI_COMMAND {
+            return ai::send_panel(settings, api, paperflow, chat_id).await;
         }
     }
     if let Some(document) = msg.get("document").filter(|v| v.is_object()) {

@@ -229,6 +229,40 @@ fn documents_table_is_additive_for_existing_volumes() {
         db.find_digest(DigestKind::Paper, "abc").unwrap(),
         Some("legacy".to_string())
     );
+    // ...and so is the additive AI-switch table.
+    db.set_ai_pass("summarization", false).unwrap();
+    assert_eq!(db.ai_pass_enabled("summarization").unwrap(), Some(false));
+}
+
+#[test]
+fn ai_pass_preferences_round_trip_and_default_to_absent() {
+    let (_dir, db) = temp_db();
+    // No row means "the operator has not chosen", which is what lets the
+    // environment default apply.
+    assert_eq!(db.ai_pass_enabled("summarization").unwrap(), None);
+
+    db.set_ai_pass("summarization", true).unwrap();
+    assert_eq!(db.ai_pass_enabled("summarization").unwrap(), Some(true));
+
+    // Setting it again replaces rather than duplicating or appending.
+    db.set_ai_pass("summarization", false).unwrap();
+    assert_eq!(db.ai_pass_enabled("summarization").unwrap(), Some(false));
+
+    // Passes are independent.
+    assert_eq!(db.ai_pass_enabled("md_cleanup").unwrap(), None);
+    db.set_ai_pass("md_cleanup", true).unwrap();
+    assert_eq!(db.ai_pass_enabled("md_cleanup").unwrap(), Some(true));
+    assert_eq!(db.ai_pass_enabled("summarization").unwrap(), Some(false));
+
+    // The preference outlives the connection.
+    let path = _dir.path().join("paperflow.db");
+    drop(db);
+    let reopened = Database::open(&path).unwrap();
+    assert_eq!(
+        reopened.ai_pass_enabled("summarization").unwrap(),
+        Some(false)
+    );
+    assert_eq!(reopened.ai_pass_enabled("md_cleanup").unwrap(), Some(true));
 }
 
 #[test]
