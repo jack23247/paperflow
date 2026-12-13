@@ -3,14 +3,14 @@
 //! The fixtures in `tests/data/sitegen_golden/` are the byte-exact pages the
 //! Python site generator (markdown-it commonmark+table, `html.escape`)
 //! produced from the repo's seed `reader/static` tree with
-//! `SITE_TITLE=Paperflow` and
-//! `PUBLIC_API_URL=http://ganimede.sal.disco.unimib.it:20808`. The Rust
-//! generator must reproduce them byte for byte.
+//! `SITE_TITLE=Paperflow`. The Rust generator must reproduce them byte for
+//! byte.
 //!
 //! The Python pipeline no longer exists. Where the Rust output intentionally
-//! deviates (e.g. `manage.html` gained the document upload form), the
-//! fixtures were regenerated from the Rust generator and the deviation is
-//! recorded in the commit that introduced it — never silently.
+//! deviates (e.g. `manage.html` gained the document upload form, or its form
+//! actions became same-origin relative), the fixtures were regenerated from
+//! the Rust generator and the deviation is recorded in the commit that
+//! introduced it — never silently.
 
 use std::fs;
 use std::path::Path;
@@ -18,7 +18,6 @@ use std::path::Path;
 use paperflow_api::sitegen::SiteGenerator;
 
 const SITE_TITLE: &str = "Paperflow";
-const PUBLIC_API_URL: &str = "http://ganimede.sal.disco.unimib.it:20808";
 
 fn fixture(name: &str) -> String {
     fs::read_to_string(Path::new("tests/data/sitegen_golden").join(name))
@@ -36,7 +35,7 @@ fn seed_tree_matches_python_golden() {
     );
 
     let pages = SiteGenerator::new()
-        .build_book(&static_dir, SITE_TITLE, PUBLIC_API_URL)
+        .build_book(&static_dir, SITE_TITLE)
         .expect("build_book failed");
     assert_eq!(pages, 1, "seed tree has exactly one SUMMARY page");
 
@@ -95,7 +94,7 @@ fn articles_tree_matches_python_golden() {
     .unwrap();
 
     let pages = SiteGenerator::new()
-        .build_book(&static_dir, SITE_TITLE, PUBLIC_API_URL)
+        .build_book(&static_dir, SITE_TITLE)
         .expect("build_book failed");
     assert_eq!(pages, 3);
 

@@ -9,7 +9,6 @@ pub mod md_clean;
 pub mod meta_repair;
 pub mod orchestrator;
 pub mod pdf_extract;
-pub mod pdfium;
 pub mod site_coord;
 pub mod sitegen;
 pub mod summarize;

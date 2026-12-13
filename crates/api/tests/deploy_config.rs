@@ -4,12 +4,12 @@
 //! Port of `backend/tests/test_deploy_config.py` (the converter tests are new
 //! with the multi-format ingestion feature).
 //!
-//! The zero-JS management page (served by the reader) posts its forms to
-//! ``PUBLIC_API_URL``. In the single-public-port deployment that URL is the
-//! reader origin itself, so ``reader/nginx/reader.conf`` must proxy ``/api/``
-//! to the backend on the shared compose network. This test pins that contract
-//! so a reader config change cannot silently break the management page again
-//! (the forms would point at a port no port-forward exists for).
+//! The zero-JS management page (served by the reader) posts its forms
+//! same-origin to relative ``/api/...`` actions. ``reader/nginx/reader.conf``
+//! must therefore proxy ``/api/`` to the backend on the shared compose
+//! network. This test pins that contract so a reader config change cannot
+//! silently break the management page again (the forms would post into a
+//! static server that has no API).
 //!
 //! The converter tests pin the security posture: no published ports, a
 //! healthcheck, a pinned markitdown with the required extras, and the backend
@@ -54,11 +54,23 @@ fn backend_compose_forwards_documented_env_vars_and_uses_health_probe() {
         "ENABLE_MD_CLEANUP:",
         "ENABLE_META_REPAIR:",
         "READER_URL:",
-        "PUBLIC_API_URL:",
     ] {
         assert!(compose.contains(var), "missing {var} in backend compose");
     }
     assert!(compose.contains("http://127.0.0.1:8000/health"));
+}
+
+#[test]
+fn backend_published_port_is_loopback_only() {
+    // The API must never be reachable from the network: the reader is the
+    // only published surface and its /api/ proxy carries the management
+    // traffic (optionally behind MANAGE_USER/MANAGE_PASSWORD). The backend's
+    // host port binds to loopback for host-local operations only.
+    let compose = repo_file("docker/backend/docker-compose.yml");
+    assert!(
+        compose.contains("\"127.0.0.1:${BACKEND_PORT:-8000}:8000\""),
+        "backend port must bind to 127.0.0.1 only, never to all interfaces"
+    );
 }
 
 #[test]

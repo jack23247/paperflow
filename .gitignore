@@ -33,7 +33,3 @@ test-pdfs/
 
 # Rust build artifacts
 /target
-
-# Vendored Pdfium binary (platform-specific, ~7.5 MB; see
-# crates/api/vendor/pdfium/README.md for provenance and download steps).
-crates/api/vendor/pdfium/lib/

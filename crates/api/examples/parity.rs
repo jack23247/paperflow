@@ -1,4 +1,4 @@
-//! Phase 0 fidelity harness: runs the Rust Pdfium extraction over the
+//! Phase 0 fidelity harness: runs the Rust pdfmd extraction over the
 //! `test-pdfs/` corpus and diffs it against the Python (pymupdf4llm)
 //! goldens in `/tmp/paperflow-goldens/goldens.json`.
 //!
@@ -72,8 +72,8 @@ fn main() {
             }
         };
 
-        // One open document per PDF: Pdfium proved unstable when a large
-        // document is opened repeatedly inside one process.
+        // One conversion per PDF: PdfDoc derives text, Markdown and
+        // metadata from the single converted document.
         let doc = match pdf_extract::PdfDoc::open(&bytes) {
             Ok(doc) => doc,
             Err(e) => {

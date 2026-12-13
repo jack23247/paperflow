@@ -9,10 +9,6 @@ data
 storage
 .env
 
-# Vendored Pdfium binaries: platform-specific dev artifacts; the images
-# install the Linux build themselves (see docker/backend/Dockerfile).
-crates/api/vendor
-
 # Generated site output (built into the volume at runtime)
 reader/static/book
 reader/static/.book.old

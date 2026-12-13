@@ -108,7 +108,7 @@ flowchart TD
 
 | Component | Responsibility |
 |---|---|
-| `crates/api` | HTTP API, ingestion, PDF processing (including Pdfium), optional LLM summarization, persistence, site and management-page generation |
+| `crates/api` | HTTP API, ingestion, PDF processing (pdfmd Markdown extraction, pure Rust), optional LLM summarization, persistence, site and management-page generation |
 | `crates/core` | Shared configuration, models, SQLite access, slug and time helpers |
 | `crates/bot` | Optional Telegram long-polling ingress; backend access exclusively over HTTP |
 | `converter/` | Internal Python/markitdown service converting PDF, DOCX, PPTX, XLSX and EPUB byte streams to Markdown |
@@ -127,9 +127,10 @@ Open `/manage.html` using the **Manage** link in the reader hub. Upload a file,
 submit an article URL, or use the rename/delete forms. Successful submissions
 redirect to `{READER_URL}/manage.html` after rebuilding the site.
 
-In Compose, `PUBLIC_API_URL` points to the reader origin, whose nginx proxies
-`/api/*` to the backend. This keeps browser forms same-origin. JSON clients
-without `Accept: text/html` receive normal JSON responses.
+Management forms post same-origin to relative `/api/*` paths, which the
+reader's nginx proxies to the backend — no API base URL configuration is
+needed. JSON clients without `Accept: text/html` receive normal JSON
+responses.
 
 ### Telegram
 
@@ -175,13 +176,12 @@ See `.env.example` for the full annotated list.
 | `SITE_TITLE` | `Paperflow` | Reader title and hub name |
 | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Optional OpenAI-compatible summarization endpoint, key and model |
 | `ENABLE_SUMMARIZATION` | empty (auto) | `true`/`false`; auto enables when `OPENAI_BASE_URL` is set |
-| `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Published host ports |
+| `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Host ports; the backend binds to `127.0.0.1` only, the reader is the only published port |
 | `MAX_UPLOAD_MB` | `50` | Paper and document upload limit |
 | `TELEGRAM_BOT_TOKEN` | empty | Bot token; empty disables bot |
 | `TELEGRAM_ALLOWED_USER_IDS` | empty | Comma-separated IDs or case-insensitive `@usernames`; empty allows anyone. Prefer stable IDs |
 | `PAPERFLOW_API_URL` | `http://127.0.0.1:8000` | Backend URL for bot; Compose uses `http://backend:8000` |
 | `READER_URL` | `http://localhost:8080` | Browser-facing reader URL for redirects and bot links |
-| `PUBLIC_API_URL` | `http://localhost:8000` | Browser-facing API URL; use reader origin in Compose |
 | `MANAGE_USER` / `MANAGE_PASSWORD` | empty | Optional management basic authentication |
 | `CONVERTER_URL` | Compose: `http://converter:8000` | Internal conversion service URL |
 
@@ -195,10 +195,12 @@ for `manage.html` and the reader's `/api/` proxy. nginx generates the htpasswd
 file at startup and uses a shared authentication realm. The book remains public
 and the bot continues to access the backend directly.
 
-**Important:** the published backend port (8000) is not protected by this
-reader-side authentication. Restrict access to it if authentication is required.
-Use `curl -u '<user>:<password>' http://localhost:8080/api/...` for authenticated
-API requests through the reader. Never commit real credentials.
+**Important:** the backend's host port binds to `127.0.0.1` only, so the API
+is not reachable from the network; management traffic reaches the backend
+exclusively through the reader's `/api/` proxy, where this authentication
+applies. For authenticated API requests use
+`curl -u '<user>:<password>' http://localhost:8080/api/...`. Never commit
+real credentials.
 
 ## Persistence and maintenance
 
@@ -237,10 +239,10 @@ or backend binary fingerprint has changed.
 
 ## Local development
 
-Use a recent stable Rust toolchain (edition 2021). Site generation is in-process.
-Pdfium is loaded at runtime: install the platform's `libpdfium` (8179 series)
-under `crates/api/vendor/pdfium/lib/` or set `PDFIUM_LIB_PATH` to its directory.
-See `crates/api/vendor/pdfium/README.md` for details. Conversion-backed ingestion
+Use a recent stable Rust toolchain (edition 2021; the `lopdf` dependency
+needs 1.88+). Site generation is in-process. PDF extraction is pure Rust
+(pdfmd for the Markdown body, lopdf for the info dictionary) — there are no
+native PDF libraries to install. Conversion-backed ingestion
 also requires a reachable converter service.
 
 ```bash

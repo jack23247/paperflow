@@ -13,7 +13,8 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    build_pdf, make_workdir, ok_conversion, test_settings, FakeConverterTransport, SAMPLE_LINES,
+    build_pdf, build_pdf_with_gap, make_workdir, ok_conversion, test_settings,
+    FakeConverterTransport, SAMPLE_LINES,
 };
 use paperflow_api::converter::ConverterClient;
 use paperflow_api::orchestrator::{
@@ -372,8 +373,10 @@ fn duplicate_doi_rejected() {
 #[test]
 fn slug_collision_gets_suffix() {
     let h = paper_harness();
-    let pdf_a = build_pdf(&["Same Title", "body a"], None, None);
-    let pdf_b = build_pdf(&["Same Title", "body b"], None, None);
+    // The title sits in its own paragraph (no info dictionary to read it
+    // from), so both uploads carry the same heuristic title and collide.
+    let pdf_a = build_pdf_with_gap(&["Same Title", "body a"], None, None, 48);
+    let pdf_b = build_pdf_with_gap(&["Same Title", "body b"], None, None, 48);
     let first = h.pipeline.process_paper(&pdf_a).unwrap();
     let second = h.pipeline.process_paper(&pdf_b).unwrap();
     assert_eq!(second.paper.slug, format!("{}-2", first.paper.slug));
@@ -458,7 +461,7 @@ fn repairer_fills_weak_metadata() {
         doi: "10.5555/dl.2021.001".to_string(),
     });
     let h = harness(Arc::new(NoopFetcher), None, Some(repairer.clone()));
-    let pdf = build_pdf(&["Deep Learning at Scale", "body line"], None, None);
+    let pdf = build_pdf_with_gap(&["Deep Learning at Scale", "body line"], None, None, 48);
     let outcome = h.pipeline.process_paper(&pdf).unwrap();
 
     // The repairer was consulted...
@@ -477,7 +480,7 @@ fn repairer_fills_weak_metadata() {
 fn repairer_failure_keeps_heuristic_metadata() {
     let repairer = FakeRepairer::new(Replacement::None);
     let h = harness(Arc::new(NoopFetcher), None, Some(repairer.clone()));
-    let pdf = build_pdf(&["Deep Learning at Scale", "body line"], None, None);
+    let pdf = build_pdf_with_gap(&["Deep Learning at Scale", "body line"], None, None, 48);
     let outcome = h.pipeline.process_paper(&pdf).unwrap();
 
     // A failed repair publishes the heuristic metadata unchanged.
@@ -629,7 +632,12 @@ fn rename_build_failure_rolls_back_title() {
     let h = paper_harness();
     let outcome = h
         .pipeline
-        .process_paper(&build_pdf(&["Sticky Title", "body"], None, None))
+        .process_paper(&build_pdf_with_gap(
+            &["Sticky Title", "body"],
+            None,
+            None,
+            48,
+        ))
         .unwrap();
     let slug = outcome.paper.slug;
 

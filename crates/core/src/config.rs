@@ -51,9 +51,6 @@ pub struct Settings {
     /// Base URL of the reader's static site, as reachable from the operator's
     /// browser (builds the absolute 303 redirect target).
     pub reader_url: String,
-    /// Base URL of this API, as reachable from the operator's browser (the
-    /// form-action base embedded in the generated manage.html).
-    pub public_api_url: String,
     /// Base URL of the markitdown converter sidecar (`converter/`), as
     /// reachable from this process. Compose hardcodes the service-to-service
     /// URL; the default is the local-development address from `.env.example`.
@@ -110,7 +107,6 @@ impl Settings {
             api_port: env_u16("API_PORT", 8000)?,
             max_upload_mb: env_int("MAX_UPLOAD_MB", 50)?,
             reader_url: env_string("READER_URL", "http://localhost:8080"),
-            public_api_url: env_string("PUBLIC_API_URL", "http://localhost:8000"),
             converter_url: env_string("CONVERTER_URL", "http://127.0.0.1:8001"),
         };
         Ok(defaults)
@@ -219,7 +215,6 @@ mod tests {
         "API_PORT",
         "MAX_UPLOAD_MB",
         "READER_URL",
-        "PUBLIC_API_URL",
         "CONVERTER_URL",
     ];
 
@@ -241,7 +236,6 @@ mod tests {
         assert_eq!(s.api_port, 8000);
         assert_eq!(s.max_upload_mb, 50);
         assert_eq!(s.reader_url, "http://localhost:8080");
-        assert_eq!(s.public_api_url, "http://localhost:8000");
         assert_eq!(s.converter_url, "http://127.0.0.1:8001");
         assert_eq!(s.data_dir, std::env::current_dir().unwrap().join("data"));
         assert!(s.enable_summarization.is_none());

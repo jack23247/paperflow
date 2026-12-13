@@ -1,5 +1,6 @@
 # Paperflow backend — REST API + site generation pipeline (Rust, port
-# 8000)
+# 8000). The host port binds to 127.0.0.1 only: the API is never published
+# to the network; the reader proxies /api/ for management traffic.
 #
 # Standalone deployment: `docker compose up --build` from this directory
 # brings up just the backend (project `paperflow-backend`). State lives in
@@ -31,6 +32,10 @@ services:
       SITE_TITLE: ${SITE_TITLE:-Paperflow}
       DATA_DIR: /data
       STATIC_DIR: /static
+      # Container-side bind address and port are fixed constants: the
+      # reader's proxy, the bot and the healthcheck all reference 8000
+      # internally. Host exposure is controlled solely by the ports mapping
+      # below (loopback-only).
       API_HOST: 0.0.0.0
       API_PORT: "8000"
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
@@ -40,12 +45,12 @@ services:
       ENABLE_SUMMARIZATION: ${ENABLE_SUMMARIZATION:-}
       ENABLE_MD_CLEANUP: ${ENABLE_MD_CLEANUP:-}
       ENABLE_META_REPAIR: ${ENABLE_META_REPAIR:-}
-      # Browser-reachable base URLs (interpolated from the host .env like the
+      # Browser-reachable base URL (interpolated from the host .env like the
       # OPENAI_* vars above): READER_URL builds the absolute 303 redirect
-      # target after a form-based API call; PUBLIC_API_URL is the form-action
-      # base embedded in the generated manage.html.
+      # target after a form-based API call. The management page's forms post
+      # same-origin to relative /api/ actions, which the reader proxies to
+      # this service — no public API base URL is needed.
       READER_URL: ${READER_URL:-}
-      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
       # Converter sidecar as reachable inside the compose network. Hardcoded
       # (not interpolated from the host .env) like the bot's PAPERFLOW_API_URL:
       # it is a service-to-service URL, and a host value would be unreachable
@@ -60,7 +65,11 @@ services:
       - ../../storage/data:/data
       - ../../storage/static:/static
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      # Loopback-only on purpose: the API is not reachable from the network.
+      # Management traffic goes through the reader's /api/ proxy
+      # (reader/nginx/reader.conf, optionally behind MANAGE_USER/MANAGE_PASSWORD);
+      # this binding serves host-local operations only (curl, local tooling).
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     depends_on:
       converter:
         condition: service_healthy

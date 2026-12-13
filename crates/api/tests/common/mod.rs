@@ -28,7 +28,25 @@ pub const SAMPLE_LINES: [&str; 5] = [
 /// A correct xref table is required for PDF readers to accept the document.
 /// The optional `/Info` dictionary (Title/Author) is registered in the PDF
 /// *trailer*, which is where PDF readers pick document metadata from.
+///
+/// The line gap is the default 24pt (one font size), which pdfmd reads as a
+/// single flowing paragraph; use [`build_pdf_with_gap`] for front-matter
+/// layouts where each line is its own paragraph.
 pub fn build_pdf(lines: &[&str], title: Option<&str>, author: Option<&str>) -> Vec<u8> {
+    build_pdf_with_gap(lines, title, author, 24)
+}
+
+/// Like [`build_pdf`], with control over the line spacing. pdfmd splits
+/// paragraphs on vertical gaps (roughly twice the font size for the fixture's
+/// 24pt type), so a larger gap gives every line its own paragraph — the
+/// layout real front matter has, and what the first-line metadata fallbacks
+/// rely on.
+pub fn build_pdf_with_gap(
+    lines: &[&str],
+    title: Option<&str>,
+    author: Option<&str>,
+    gap: i32,
+) -> Vec<u8> {
     let mut parts: Vec<u8> = b"BT /F1 24 Tf 72 720 Td ".to_vec();
     for (i, line) in lines.iter().enumerate() {
         let escaped = line.replace('(', r"\(").replace(')', r"\)");
@@ -36,7 +54,7 @@ pub fn build_pdf(lines: &[&str], title: Option<&str>, author: Option<&str>) -> V
         parts.extend(latin1(&escaped));
         parts.extend_from_slice(b") Tj");
         if i + 1 < lines.len() {
-            parts.extend_from_slice(b" 0 -24 Td ");
+            parts.extend(format!(" 0 -{gap} Td ").into_bytes());
         }
     }
     parts.extend_from_slice(b" ET");

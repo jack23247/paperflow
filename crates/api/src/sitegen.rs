@@ -96,9 +96,7 @@ impl SiteGenerator {
     ///
     /// ``site_title`` is the instance name (``Settings.site_title``, from
     /// ``SITE_TITLE`` in the environment/.env); it appears in every page's
-    /// ``<title>`` and in the hub's menu bar. ``public_api_url`` is the API's
-    /// browser-reachable base URL, embedded as the form-action base in the
-    /// zero-JS management page.
+    /// ``<title>`` and in the hub's menu bar.
     ///
     /// Returns the number of content pages written. Errors when the source
     /// tree is missing or corrupt.
@@ -106,7 +104,6 @@ impl SiteGenerator {
         &self,
         static_dir: &Path,
         site_title: &str,
-        public_api_url: &str,
     ) -> Result<usize, GenerationError> {
         let src = static_dir.join("src");
         let book_dir = static_dir.join("book");
@@ -154,7 +151,7 @@ impl SiteGenerator {
         )?;
         fs::write(
             book_dir.join("manage.html"),
-            self.render_manage(&sections, site_title, public_api_url),
+            self.render_manage(&sections, site_title),
         )?;
         self.copy_theme(&static_dir.join("theme"), &book_dir)?;
         Ok(pages)
@@ -283,50 +280,38 @@ impl SiteGenerator {
     /// Plain HTML forms only (no JavaScript): PDF upload
     /// (multipart), document upload (multipart), URL ingestion, and a
     /// per-article rename + delete row for every ``papers/`` /
-    /// ``documents/`` / ``web/`` SUMMARY entry. All forms POST cross-origin
-    /// to ``public_api_url`` — simple form requests trigger no preflight, so
-    /// no proxy is needed on the reader. Success answers with 303 back to
-    /// the absolute ``{reader_url}/manage.html``.
-    pub fn render_manage(
-        &self,
-        sections: &[TocSection],
-        site_title: &str,
-        public_api_url: &str,
-    ) -> String {
-        let api = html_escape(public_api_url);
+    /// ``documents/`` / ``web/`` SUMMARY entry. All forms POST same-origin
+    /// to relative ``/api/...`` actions — the reader serves this page and
+    /// proxies ``/api/`` to the backend on the internal network. Success
+    /// answers with 303 back to the absolute ``{reader_url}/manage.html``.
+    pub fn render_manage(&self, sections: &[TocSection], site_title: &str) -> String {
         let mut parts: Vec<String> = vec![
             "<main id=\"content\">".to_string(),
             "<h1>Manage</h1>".to_string(),
-            format!(
-                "\n<section class=\"manage-group\">\n<h2>Upload a PDF paper</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"{api}/api/papers/upload\">\n  <input type=\"file\" name=\"file\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>"
-            ),
-            format!(
-                "\n<section class=\"manage-group\">\n<h2>Upload a document</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"{api}/api/documents/upload\">\n  <input type=\"file\" name=\"file\" accept=\".docx,.pptx,.xlsx,.epub,.md,.txt\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>"
-            ),
-            format!(
-                "\n<section class=\"manage-group\">\n<h2>Ingest a web article</h2>\n<form method=\"post\" action=\"{api}/api/web\">\n  <input type=\"url\" name=\"url\" placeholder=\"https://…\" required>\n  <input type=\"submit\" value=\"Ingest\">\n</form>\n</section>"
-            ),
+            "\n<section class=\"manage-group\">\n<h2>Upload a PDF paper</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
+            "\n<section class=\"manage-group\">\n<h2>Upload a document</h2>\n<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/documents/upload\">\n  <input type=\"file\" name=\"file\" accept=\".docx,.pptx,.xlsx,.epub,.md,.txt\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>\n</section>".to_string(),
+            "\n<section class=\"manage-group\">\n<h2>Ingest a web article</h2>\n<form method=\"post\" action=\"/api/web\">\n  <input type=\"url\" name=\"url\" placeholder=\"https://…\" required>\n  <input type=\"submit\" value=\"Ingest\">\n</form>\n</section>".to_string(),
         ];
         for section in sections {
             let mut items: Vec<String> = section
                 .entries
                 .iter()
                 .filter(|entry| entry.target.starts_with("papers/"))
-                .map(|entry| manage_item(entry, "paper", &api))
+                .map(|entry| manage_item(entry, "paper"))
                 .collect();
             items.extend(
                 section
                     .entries
                     .iter()
                     .filter(|entry| entry.target.starts_with("documents/"))
-                    .map(|entry| manage_item(entry, "document", &api)),
+                    .map(|entry| manage_item(entry, "document")),
             );
             items.extend(
                 section
                     .entries
                     .iter()
                     .filter(|entry| entry.target.starts_with("web/"))
-                    .map(|entry| manage_item(entry, "web", &api)),
+                    .map(|entry| manage_item(entry, "web")),
             );
             if items.is_empty() {
                 continue;
@@ -379,14 +364,14 @@ impl SiteGenerator {
 /// JavaScript. ``kind`` maps to the API's path segment (``paper`` ->
 /// ``/api/papers``, ``document`` -> ``/api/documents``, ``web`` ->
 /// ``/api/web``).
-fn manage_item(entry: &TocEntry, kind: &str, api: &str) -> String {
+fn manage_item(entry: &TocEntry, kind: &str) -> String {
     let slug = file_stem(&entry.target);
     let segment = API_PATHS
         .iter()
         .find(|(k, _)| *k == kind)
         .map(|(_, v)| *v)
         .unwrap_or("papers");
-    let base = format!("{api}/api/{segment}/{}", html_escape(&slug));
+    let base = format!("/api/{segment}/{}", html_escape(&slug));
     let label = html_escape(&entry.label);
     format!(
         "\n<div class=\"manage-item\">\n<p>{label}</p>\n<form method=\"post\" action=\"{base}/rename\">\n  <input type=\"text\" name=\"title\" value=\"{label}\" required>\n  <input type=\"submit\" value=\"Rename\">\n</form>\n<form method=\"post\" action=\"{base}/delete\">\n  <input type=\"checkbox\" name=\"confirm\" required title=\"Check to confirm deletion\">\n  <input type=\"submit\" value=\"Delete\">\n</form>\n</div>"

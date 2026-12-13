@@ -5,14 +5,13 @@
 //! files and no external lookups.
 //!
 //! One Python test has no Rust counterpart: `extract_markdown` degrading when
-//! the external `pymupdf4llm` converter raises. The Rust port assembles the
-//! Markdown in-process and its fallback is structural (`PdfDoc::
-//! extract_markdown` maps any assembly error to the plain text), with no
-//! converter to monkeypatch.
+//! the converter raises. The Rust pipeline converts with pdfmd in-process; a
+//! document pdfmd cannot convert fails at `PdfDoc::open` (the upload is
+//! rejected), and a page without a text layer contributes no text.
 
 mod common;
 
-use common::{build_pdf, SAMPLE_LINES};
+use common::{build_pdf, build_pdf_with_gap, SAMPLE_LINES};
 use paperflow_api::pdf_extract::{
     build_paper_markdown, extract_markdown, extract_text, first_page_text, slugify, PdfDoc,
 };
@@ -67,6 +66,16 @@ fn markdown_body_embedded_in_paper_markdown() {
 fn metadata_from_pdf_dict() {
     let pdf = sample_pdf();
     let doc = PdfDoc::open(&pdf).unwrap();
+    // The info dictionary is read via lopdf and surfaced to the repair prompt.
+    let info = doc.raw_info();
+    assert_eq!(
+        info.get("title").map(String::as_str),
+        Some("Attention Is All You Need")
+    );
+    assert_eq!(
+        info.get("author").map(String::as_str),
+        Some("A. Singh, B. Lee")
+    );
     let meta = doc.extract_metadata().unwrap();
     assert_eq!(meta.title, "Attention Is All You Need");
     assert_eq!(
@@ -82,7 +91,15 @@ fn metadata_from_pdf_dict() {
 
 #[test]
 fn title_falls_back_to_first_line() {
-    let pdf = build_pdf(&["My Fallback Title Here", "body text 2025"], None, None);
+    // Realistic front matter: the title sits in its own paragraph (a gap of
+    // twice the font size), so it is the first line of text when there is
+    // no info dictionary to read the title from.
+    let pdf = build_pdf_with_gap(
+        &["My Fallback Title Here", "body text 2025"],
+        None,
+        None,
+        48,
+    );
     let doc = PdfDoc::open(&pdf).unwrap();
     let meta = doc.extract_metadata().unwrap();
     assert_eq!(meta.title, "My Fallback Title Here");

@@ -18,7 +18,7 @@
 
 <section class="manage-group">
 <h2>Upload a PDF paper</h2>
-<form method="post" enctype="multipart/form-data" action="http://ganimede.sal.disco.unimib.it:20808/api/papers/upload">
+<form method="post" enctype="multipart/form-data" action="/api/papers/upload">
   <input type="file" name="file" required>
   <input type="submit" value="Upload">
 </form>
@@ -26,7 +26,7 @@
 
 <section class="manage-group">
 <h2>Upload a document</h2>
-<form method="post" enctype="multipart/form-data" action="http://ganimede.sal.disco.unimib.it:20808/api/documents/upload">
+<form method="post" enctype="multipart/form-data" action="/api/documents/upload">
   <input type="file" name="file" accept=".docx,.pptx,.xlsx,.epub,.md,.txt" required>
   <input type="submit" value="Upload">
 </form>
@@ -34,7 +34,7 @@
 
 <section class="manage-group">
 <h2>Ingest a web article</h2>
-<form method="post" action="http://ganimede.sal.disco.unimib.it:20808/api/web">
+<form method="post" action="/api/web">
   <input type="url" name="url" placeholder="https://…" required>
   <input type="submit" value="Ingest">
 </form>
@@ -44,22 +44,22 @@
 
 <div class="manage-item">
 <p>Sample Paper</p>
-<form method="post" action="http://ganimede.sal.disco.unimib.it:20808/api/papers/sample-paper/rename">
+<form method="post" action="/api/papers/sample-paper/rename">
   <input type="text" name="title" value="Sample Paper" required>
   <input type="submit" value="Rename">
 </form>
-<form method="post" action="http://ganimede.sal.disco.unimib.it:20808/api/papers/sample-paper/delete">
+<form method="post" action="/api/papers/sample-paper/delete">
   <input type="checkbox" name="confirm" required title="Check to confirm deletion">
   <input type="submit" value="Delete">
 </form>
 </div>
 <div class="manage-item">
 <p>Sample Post</p>
-<form method="post" action="http://ganimede.sal.disco.unimib.it:20808/api/web/sample-post/rename">
+<form method="post" action="/api/web/sample-post/rename">
   <input type="text" name="title" value="Sample Post" required>
   <input type="submit" value="Rename">
 </form>
-<form method="post" action="http://ganimede.sal.disco.unimib.it:20808/api/web/sample-post/delete">
+<form method="post" action="/api/web/sample-post/delete">
   <input type="checkbox" name="confirm" required title="Check to confirm deletion">
   <input type="submit" value="Delete">
 </form>

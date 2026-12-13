@@ -7,8 +7,7 @@
 #
 # Multi-stage build, mirroring docker/backend/Dockerfile: the builder
 # compiles the workspace binary (OpenSSL headers + C toolchain for the TLS
-# stack), the runtime is plain debian-slim with the TLS roots. Unlike the
-# backend, no Pdfium is needed — the bot talks HTTP only.
+# stack), the runtime is plain debian-slim with the TLS roots.
 FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update \

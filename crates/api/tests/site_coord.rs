@@ -252,9 +252,7 @@ fn build_renders_pages_toc_and_theme() {
     let temp = tempfile::tempdir().unwrap();
     let workdir = make_workdir(temp.path());
     let static_dir = &workdir.static_dir;
-    let pages = generator()
-        .build_book(static_dir, "Test", "http://localhost:8000")
-        .unwrap();
+    let pages = generator().build_book(static_dir, "Test").unwrap();
     assert_eq!(pages, 1); // only index.md is listed in SUMMARY
     let book = static_dir.join("book");
     let index = fs::read_to_string(book.join("index.html")).unwrap();
@@ -270,11 +268,11 @@ fn build_renders_pages_toc_and_theme() {
     assert!(toc.contains(
         r#"<span class="page-label">Hub · <a class="contents-link" href="manage.html">Manage</a> · Test</span>"#
     ));
-    // The management page is written into the book root; its global forms post
-    // to the public API base (the zero-JS page needs no proxy).
+    // The management page is written into the book root; its global forms
+    // post same-origin to relative /api/ actions (the reader proxies them).
     let manage = fs::read_to_string(book.join("manage.html")).unwrap();
-    assert!(manage.contains("action=\"http://localhost:8000/api/papers/upload\""));
-    assert!(manage.contains("action=\"http://localhost:8000/api/web\""));
+    assert!(manage.contains("action=\"/api/papers/upload\""));
+    assert!(manage.contains("action=\"/api/web\""));
     // Theme and vendored font were copied into the built site.
     assert!(book.join("theme").join("style.css").is_file());
     assert!(book
@@ -293,7 +291,7 @@ fn build_renders_pages_toc_and_theme() {
 }
 
 #[test]
-fn manage_page_items_target_public_api() {
+fn manage_page_items_target_api_paths() {
     let temp = tempfile::tempdir().unwrap();
     let workdir = make_workdir(temp.path());
     let static_dir = &workdir.static_dir;
@@ -316,18 +314,16 @@ fn manage_page_items_target_public_api() {
         ),
     )
     .unwrap();
-    generator()
-        .build_book(static_dir, "Test", "http://api.example:8000")
-        .unwrap();
+    generator().build_book(static_dir, "Test").unwrap();
     let manage = fs::read_to_string(static_dir.join("book").join("manage.html")).unwrap();
     // Per-article rows keep the slug in the path; static form actions can
     // address it without JavaScript.
-    assert!(manage.contains("action=\"http://api.example:8000/api/papers/sample-paper/rename\""));
-    assert!(manage.contains("action=\"http://api.example:8000/api/papers/sample-paper/delete\""));
-    assert!(manage.contains("action=\"http://api.example:8000/api/documents/sample-doc/rename\""));
-    assert!(manage.contains("action=\"http://api.example:8000/api/documents/sample-doc/delete\""));
-    assert!(manage.contains("action=\"http://api.example:8000/api/web/my-article/rename\""));
-    assert!(manage.contains("action=\"http://api.example:8000/api/web/my-article/delete\""));
+    assert!(manage.contains("action=\"/api/papers/sample-paper/rename\""));
+    assert!(manage.contains("action=\"/api/papers/sample-paper/delete\""));
+    assert!(manage.contains("action=\"/api/documents/sample-doc/rename\""));
+    assert!(manage.contains("action=\"/api/documents/sample-doc/delete\""));
+    assert!(manage.contains("action=\"/api/web/my-article/rename\""));
+    assert!(manage.contains("action=\"/api/web/my-article/delete\""));
     // manage.html is not a SUMMARY entry, so the TOC never lists it (the only
     // manage.html link in toc.html is the hub bar's Manage link).
     let toc = fs::read_to_string(static_dir.join("book").join("toc.html")).unwrap();
@@ -344,9 +340,7 @@ fn pipe_tables_render_as_html_tables() {
         "# Intro\n\n| Field | Value |\n| --- | --- |\n| Authors | A, B |\n| Year | 2018 |\n",
     )
     .unwrap();
-    generator()
-        .build_book(static_dir, "Test", "http://localhost:8000")
-        .unwrap();
+    generator().build_book(static_dir, "Test").unwrap();
     let index = fs::read_to_string(static_dir.join("book").join("index.html")).unwrap();
     assert!(index.contains("<table>"));
     assert!(index.contains("<th>Field</th>"));
@@ -359,15 +353,11 @@ fn rebuild_replaces_stale_pages() {
     let temp = tempfile::tempdir().unwrap();
     let workdir = make_workdir(temp.path());
     let static_dir = &workdir.static_dir;
-    generator()
-        .build_book(static_dir, "Test", "http://localhost:8000")
-        .unwrap();
+    generator().build_book(static_dir, "Test").unwrap();
     let summary = summary_path(&workdir);
     let text = fs::read_to_string(&summary).unwrap();
     fs::write(&summary, text.replace("- [Intro](index.md)\n", "")).unwrap();
-    generator()
-        .build_book(static_dir, "Test", "http://localhost:8000")
-        .unwrap();
+    generator().build_book(static_dir, "Test").unwrap();
     // Stale page gone.
     assert!(!static_dir.join("book").join("index.html").exists());
     assert!(static_dir.join("book").join("toc.html").is_file());
@@ -391,9 +381,7 @@ fn hub_sections_and_nested_entry_links() {
         "# Summary\n\n- [Intro](index.md)\n- [Ext](https://example.com/)\n\n# Web\n\n- [My Article](web/nested-article.md)\n",
     )
     .unwrap();
-    let pages = generator()
-        .build_book(static_dir, "Test", "http://localhost:8000")
-        .unwrap();
+    let pages = generator().build_book(static_dir, "Test").unwrap();
     assert_eq!(pages, 2); // the external link is not rendered
     let book = static_dir.join("book");
     let toc = fs::read_to_string(book.join("toc.html")).unwrap();
@@ -441,9 +429,7 @@ fn generation_errors() {
             }
             _ => unreachable!(),
         }
-        let err = generator()
-            .build_book(static_dir, "Test", "http://localhost:8000")
-            .unwrap_err();
+        let err = generator().build_book(static_dir, "Test").unwrap_err();
         assert!(
             err.to_string().contains(expected),
             "corrupt={corrupt}: {err}"

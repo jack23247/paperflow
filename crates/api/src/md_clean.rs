@@ -1,7 +1,7 @@
 //! Optional LLM cleanup of the Markdown extracted from paper PDFs (port of
 //! `backend/md_clean.py`).
 //!
-//! pymupdf4llm/Pdfium extraction already produces good Markdown; what the PDF
+//! pdfmd extraction already produces good Markdown; what the PDF
 //! layout leaves behind is page furniture: repeated running headers and
 //! footers, standalone page-number lines, verbatim duplicated lines, and
 //! occasional structural damage.

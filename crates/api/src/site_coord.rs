@@ -184,11 +184,7 @@ impl BookCoordinator {
     pub fn build(&self, work: &Path) -> Result<String, BuildError> {
         let staged = work.join("static");
         let pages = SiteGenerator::new()
-            .build_book(
-                &staged,
-                &self.settings.site_title,
-                &self.settings.public_api_url,
-            )
+            .build_book(&staged, &self.settings.site_title)
             .map_err(|exc| BuildError::msg(format!("site generation failed: {exc}")))?;
         tracing::info!("site build ok in {staged:?}; {pages} page(s) rendered");
         Ok(format!(
