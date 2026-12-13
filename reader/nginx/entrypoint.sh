@@ -40,4 +40,43 @@ else
     echo "reader: basic auth disabled (set MANAGE_USER and MANAGE_PASSWORD to enable)"
 fi
 
+# The user-agent gate for the vendored fonts. The list itself is a plain
+# bind-mounted file (reader/nginx/old-user-agents.conf), so an operator can
+# retune which agents are denied Courier Prime without touching code or
+# rebuilding the image; this turns it into the snippet reader.conf includes.
+# An empty list writes an empty snippet, which is a no-op include: everyone is
+# served the fonts.
+UA_LIST=/etc/nginx/paperflow/old-user-agents.conf
+FONT_GATE="$AUTH_DIR/font-gate.inc"
+: > "$FONT_GATE"
+
+if [ -r "$UA_LIST" ]; then
+    # Strip comments and surrounding whitespace, then drop blank lines. A
+    # pattern holding a double quote would close the nginx string early and
+    # stop nginx from starting, so those lines are reported and dropped rather
+    # than allowed to take the reader down.
+    patterns=$(sed -e 's/#.*$//' "$UA_LIST" \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        | grep -v '^$' || true)
+    quoted=$(printf '%s\n' "$patterns" | grep -c '"' || true)
+    if [ "$quoted" -gt 0 ]; then
+        echo "reader: ignoring $quoted user-agent line(s) containing a double quote" >&2
+        patterns=$(printf '%s\n' "$patterns" | grep -v '"' || true)
+    fi
+    if [ -n "$patterns" ]; then
+        count=$(printf '%s\n' "$patterns" | wc -l | tr -d '[:space:]')
+        regex=$(printf '%s\n' "$patterns" | paste -sd'|' -)
+        {
+            echo 'if ($http_user_agent ~* "'"$regex"'") {'
+            echo '    return 404;'
+            echo '}'
+        } > "$FONT_GATE"
+        echo "reader: withholding the vendored fonts from $count user-agent pattern(s)"
+    else
+        echo "reader: no user-agent patterns configured; serving the vendored fonts to everyone"
+    fi
+else
+    echo "reader: $UA_LIST is not readable; serving the vendored fonts to everyone"
+fi
+
 exec nginx -g 'daemon off;'

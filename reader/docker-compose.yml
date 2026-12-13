@@ -40,6 +40,10 @@ services:
       # Read-only bind of the repo-root storage/static directory (path
       # relative to this file); the backend produces the content there.
       - ../storage/static:/static:ro
+      # The user-agent list that withholds the vendored Courier Prime from old
+      # browsers. Bind-mounted so retuning it is an edit plus a restart, with
+      # no image rebuild; the entrypoint reads it at start (see entrypoint.sh).
+      - ../reader/nginx/old-user-agents.conf:/etc/nginx/paperflow/old-user-agents.conf:ro
     ports:
       - "${READER_PORT:-8080}:8080"
     depends_on:

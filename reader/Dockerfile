@@ -18,6 +18,11 @@ RUN rm /etc/nginx/conf.d/default.conf
 COPY reader/nginx/reader.conf /etc/nginx/conf.d/reader.conf
 COPY reader/nginx/entrypoint.sh /entrypoint.sh
 
+# The user-agent list that withholds the vendored fonts from old browsers.
+# Baked in as the default and bind-mounted over by docker-compose, so an
+# operator can retune it without a rebuild (see entrypoint.sh).
+COPY reader/nginx/old-user-agents.conf /etc/nginx/paperflow/old-user-agents.conf
+
 # The entrypoint materializes the optional basic-auth snippet
 # (MANAGE_USER/MANAGE_PASSWORD) under /var/run/paperflow and starts nginx
 # in the foreground. CMD [] clears the image's inherited CMD (nginx's own
