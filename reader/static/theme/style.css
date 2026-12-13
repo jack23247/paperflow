@@ -119,6 +119,15 @@ body {
     max-width: 50em;
     margin-inline: auto;
     padding: 1.5em;
+    /* Long URLs, DOIs and slugs must wrap rather than widen the page and drag
+       the whole layout into a horizontal scroll. overflow-wrap is inherited,
+       so this covers the metadata tables and lists too; word-wrap is the
+       legacy spelling for engines that only know it. This lives in the base
+       rule rather than a media query because it is what stops a page breaking
+       on a narrow screen at all, and an engine that does not understand
+       queries still needs it. */
+    overflow-wrap: break-word;
+    word-wrap: break-word;
 }
 
 /* Justified body text. hyphens: auto is a progressive enhancement; the
@@ -155,6 +164,10 @@ body {
     font-style: italic;
     padding: 0.75em;
     overflow-x: auto;
+    /* Code keeps its own line structure and scrolls sideways instead of
+       wrapping: breaking inside it would misalign what it is showing. */
+    overflow-wrap: normal;
+    word-wrap: normal;
 }
 
 #content pre code {
@@ -183,3 +196,43 @@ body {
     The hub is a plain page rendered like any other: a literal <h1> heading
     and <section>/<h2>-led link lists. The #content rules above style it; no
     extra chrome is needed. */
+
+/* --- Narrow screens -------------------------------------------------------------
+    Phones, small old machines, and anything else offering less than about
+    640px (40em at the browser's default 16px). Two things go wrong at that
+    width, and neither is a matter of taste: justified text in a short column
+    stretches a handful of words across the whole line, and padding that reads
+    as generous on an e-ink panel costs real characters here.
+
+    The rule that must hold even where media queries are unknown — a very old
+    engine — is the word wrapping in the base #content rule above, not here.
+
+    40em is deliberately low. An e-ink panel is itself narrow, and dropping
+    below this only ever affects screens too short to justify comfortably;
+    raising it would start changing panels that have room for the justified
+    look the theme is built around. */
+@media (max-width: 40em) {
+    #content {
+        padding: 0.75em;
+    }
+
+    /* Justification is the one thing that gets worse, not better, as the
+       column narrows. hyphens: auto still applies, which is what keeps the
+       right edge from going ragged. */
+    #content p,
+    #content li,
+    #content dd,
+    #content dt,
+    #content td {
+        text-align: left;
+    }
+
+    #menu-bar {
+        padding-inline: 0.5em;
+    }
+
+    #content th,
+    #content td {
+        padding: 0.25em;
+    }
+}
