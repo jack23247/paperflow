@@ -42,6 +42,18 @@ All pipelines publish Markdown to the source tree, update `SUMMARY.md` and
 rebuild the static site in-process. The library is organized into Papers, Web
 and Documents.
 
+Every generated document passes through the same character filter
+(`paperflow_core::text::strip_unicode`) before it is written, so the character
+set of a page never depends on which ingestion produced it. Invisible
+characters are dropped — control characters other than the newline and tab that
+Markdown is written in, zero-width and bidi marks, the replacement character and
+private-use glyphs, all of which PDF extraction produces from embedded fonts and
+none of which an e-ink panel can draw. Typographic punctuation is folded to its
+ASCII equivalent: ligatures, curly quotes, dashes, the ellipsis and the exotic
+space widths a word processor leaves behind. Accented letters, non-Latin scripts
+and mathematical symbols are kept, because those are content rather than litter:
+a paper in Greek stays in Greek.
+
 #### Pipeline A: Papers
 
 - Accept PDF uploads through the API, management page or Telegram bot.
@@ -101,6 +113,30 @@ rejection. Pressing the button twice is refused: a key works once.
 Use a forced-light, high-contrast, monospace theme with vendored fonts, a
 structured table of contents and book-style pagination. Navigation must work
 without JavaScript on older browsers and Kindle devices.
+
+Courier Prime is vendored under the theme so every glyph comes from the server,
+but the reader withholds the faces from user agents that cannot use them or
+would render them badly: nginx answers 404 for `theme/fonts/*.ttf` when the
+`User-Agent` matches a list of old browsers, and the stylesheet's own stack
+(`"Courier Prime", "Courier New", monospace`) then settles on a builtin font
+without transferring four files that would never be drawn. The list is a
+heuristic and deliberately conservative — a modern browser missing from it keeps
+its font, which is the safe way to be wrong.
+
+The list itself is configuration, not code. It lives in
+`reader/nginx/old-user-agents.conf`, one case-insensitive pattern per line with
+`#` comments, and is bind-mounted read-only into the reader. Retuning it is an
+edit plus a restart, with no image rebuild:
+
+```bash
+$EDITOR reader/nginx/old-user-agents.conf
+docker compose restart reader
+```
+
+An empty list is valid: the entrypoint writes an empty snippet, the nginx
+include is a no-op, and everyone is served the fonts. The entrypoint
+(`reader/nginx/entrypoint.sh`) turns the list into that snippet at container
+start, the same way it materializes the optional basic-auth snippet.
 
 OCR for scanned PDFs and automatic paper retrieval from arXiv or other sources
 are outside the current scope.
@@ -182,6 +218,49 @@ passes in display order with their labels, and `POST /api/system/ai` accepts
 either the page's form or a JSON object of pass names to booleans
 (`{"md_cleanup": false}`); a pass it does not mention is left alone. Its reply
 carries the refreshed panel, so a client can redraw itself without a second read.
+
+#### Disclosure when the model adjusts the full text
+
+When the Markdown cleanup pass changes an extracted paper body, the published
+page discloses it in two places, because a paper runs to thousands of lines and
+neither half belongs in the middle of it.
+
+Under **Full Text**, where a reader meets it first, is the disclaimer, ending
+with a link to the summary:
+
+```markdown
+This text was adjusted by an AI model after extraction. It is instructed to remove only page
+furniture left over from the PDF layout, such as running headers, footers, page numbers and
+duplicated lines, and never to rewrite, reorder, summarize or invent content. [See the summary
+of changes at the end.](#model-changes)
+```
+
+At the very end of the page, past the references, are the measured counts:
+
+```markdown
+<h3 id="model-changes">Summary of changes</h3>
+
+Measured by comparing the cleaned text with the extracted one, not reported by the model.
+
+- 87 lines removed
+- 28 lines added
+```
+
+The counts are measured by comparing the cleaned body with the extracted one, not
+asked of the model: the cleanup prompt requires the reply to be *only* the cleaned
+Markdown, so it cannot also report what it did, and a comparison cannot be talked
+into understating. A line added, repairing an unclosed code fence say, is reported
+just as openly as a line removed.
+
+The summary heading is raw HTML because the anchor has to reach the page: comrak
+derives no ids from headings, and the site generator renders with raw HTML
+enabled. Both halves take their anchor from one constant, so the link cannot
+drift from its target.
+
+Neither half appears when nothing was adjusted. Whitespace and blank-line churn
+does not count, nor does the trim the pass applies to its own reply, so the
+disclosure means real content lines moved. Papers, web articles and documents are
+unaffected: cleanup runs on paper bodies only.
 
 > **Upgrade note.** Upload digests are recorded from the moment this behaviour
 > ships. Original PDFs and documents are not retained, so items ingested

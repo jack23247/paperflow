@@ -15,23 +15,32 @@
 <article>
 <h1>Paperflow</h1>
 <p>Welcome to your self-hosted knowledge base, optimized for e-ink readers.</p>
-<p>This book is generated automatically from two pipelines:</p>
+<p>This book is generated automatically from three pipelines:</p>
 <ul>
 <li><strong>Papers</strong> — technical PDFs are extracted, summarized, and published as
 reflowable Markdown. See the <code># Papers</code> section.</li>
 <li><strong>Web</strong> — web articles ingested by URL are fetched, converted to Markdown,
 and published as their own page. See the <code># Web</code> section.</li>
+<li><strong>Documents</strong> — uploaded <code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, <code>.epub</code>, <code>.md</code> and <code>.txt</code>
+files are converted to Markdown and published alongside them. See the
+<code># Documents</code> section.</li>
 </ul>
 <p>Every page carries a <strong>Contents</strong> link in its title bar that leads to the
-table-of-contents page, which lists every paper and web article as plain
-HTML links — that is how you move between documents. The site is fully usable
-with JavaScript disabled, and every font is served by the server.</p>
+table-of-contents page, which lists every paper, web article and document as
+plain HTML links — that is how you move between documents. The site is fully
+usable with JavaScript disabled, and every font is served by the server.</p>
+<p>Where an AI model has cleaned a paper's text after extraction, the page says so
+under <strong>Full Text</strong> and links to a measured summary of what changed at the very
+end. Nothing is published as extracted text without that note when it was
+adjusted.</p>
 <h2>Reading on a Kindle</h2>
 <ol>
 <li>Open the Kindle web browser.</li>
 <li>Navigate to the address shown by your administrator (port <code>8080</code>).</li>
 <li>Open the <strong>Contents</strong> page from the title bar; every page is a plain
-HTML document with high-contrast, justified, monospace typography.</li>
+HTML document with high-contrast, monospace typography. Body text is
+justified where the screen is wide enough to justify comfortably, and
+left-aligned on narrower ones.</li>
 </ol>
 </article>
 </main>
