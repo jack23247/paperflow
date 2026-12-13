@@ -14,6 +14,9 @@
 //!   per-article rename and delete via plain HTML forms) written into the book
 //!   root and linked from the hub's bar; it is not a SUMMARY entry, so it never
 //!   appears in the TOC;
+//! * ``50x.html`` is the themed page the reader's nginx serves for a
+//!   502/503/504 on the ``/api/`` proxy; like ``manage.html`` it lives at the
+//!   book root and is not a SUMMARY entry;
 //! * Markdown is rendered with the CommonMark preset plus the GFM ``table``
 //!   rule (comrak), so pipe tables (e.g. the paper/web metadata tables) render
 //!   as real ``<table>`` elements;
@@ -32,6 +35,8 @@ use crate::ai::AiPanel;
 
 pub const SUMMARY_FILENAME: &str = "SUMMARY.md";
 pub const TOC_PAGE: &str = "toc.html";
+/// The gateway-error page the reader serves for a 502/503/504.
+pub const GATEWAY_ERROR_PAGE: &str = "50x.html";
 pub const STYLE_NAME: &str = "style.css";
 pub const FONT_DIR_NAME: &str = "fonts";
 
@@ -165,6 +170,10 @@ impl SiteGenerator {
         fs::write(
             book_dir.join("manage.html"),
             self.render_manage(&sections, site_title),
+        )?;
+        fs::write(
+            book_dir.join(GATEWAY_ERROR_PAGE),
+            self.render_gateway_error(site_title),
         )?;
         self.copy_theme(&static_dir.join("theme"), &book_dir)?;
         Ok(pages)
@@ -352,6 +361,30 @@ impl SiteGenerator {
         // rel_prefix empty since it lives at the book root); the <h1> in the
         // body is fine here because only the hub suppresses one.
         self.render_page("Manage", &body, site_title, "", false)
+    }
+
+    /// The themed page the reader serves for a 502/503/504 (``50x.html``).
+    ///
+    /// The reader proxies ``/api/`` to the backend, and an ingestion runs to
+    /// completion inside the one request that started it: the backend replies
+    /// only once the item is published. A gateway error therefore usually does
+    /// *not* mean the upload was lost — it means the proxy stopped waiting,
+    /// and the item may well have been published anyway. Saying so beats
+    /// leaving the user to guess whether to upload again.
+    ///
+    /// It is generated into the book rather than shipped inside the reader
+    /// image so that it carries the configured site title and the real
+    /// stylesheet like every other page. Before the first build there is none
+    /// and nginx falls back to its own error page.
+    pub fn render_gateway_error(&self, site_title: &str) -> String {
+        let body = "<h1>Request did not finish</h1>\n\
+                    <p>The reader stopped waiting for an answer before the \
+                    backend gave one.</p>\n\
+                    <p>An upload or ingestion may still be running, or may have \
+                    finished after the page gave up. Refresh the management page \
+                    in a little while: if the item is listed, it was published.</p>\n\
+                    <p><a href=\"manage.html\">Back to Manage</a></p>";
+        self.render_page("Request did not finish", body, site_title, "", false)
     }
 
     /// The AI subheading inside the paper-upload group, or `None` when there is
@@ -631,6 +664,20 @@ mod tests {
         assert!(paper < ai, "the switches follow the paper upload");
         assert!(ai < paper_close, "the switches sit inside the paper group");
         assert!(paper_close < at("<h2>Upload a document</h2>"));
+    }
+
+    #[test]
+    fn gateway_error_page_explains_that_the_item_may_have_been_published() {
+        let html = SiteGenerator::new().render_gateway_error("Test");
+        // The page is served by nginx for a 502/503/504, so it must stand on
+        // its own: themed, linked back to the management page, and honest that
+        // a timed-out upload is not necessarily a lost one.
+        assert!(html.contains("<h1>Request did not finish</h1>"));
+        assert!(html.contains("may still be running"));
+        assert!(html.contains("<a href=\"manage.html\">Back to Manage</a>"));
+        assert!(html.contains("theme/style.css"));
+        assert!(html.contains("Test"), "the site title is carried through");
+        assert!(!html.contains("<script"));
     }
 
     #[test]

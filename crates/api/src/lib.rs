@@ -12,5 +12,6 @@ pub mod orchestrator;
 pub mod pdf_extract;
 pub mod site_coord;
 pub mod sitegen;
+pub mod stash;
 pub mod summarize;
 pub mod web_fetch;

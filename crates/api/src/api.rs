@@ -34,6 +34,11 @@
 //! * Form-based uploads and web ingestion (``POST /api/papers/upload`` and
 //!   ``POST /api/web`` from the management page) also answer the browser with a
 //!   303; JSON clients keep the 201 JSON contract on both.
+//! * ``POST /api/papers/{slug}/replace`` / ``POST /api/documents/{slug}/replace``
+//!   / ``POST /api/web/{slug}/replace`` — overwrite an item after a duplicate
+//!   was rejected (410 once the stashed upload has expired or been used). An
+//!   upload replaces itself with bytes held briefly by ``UploadStash``, because
+//!   a browser cannot resend a file input; an article re-posts its URL.
 //! * ``GET /health`` — liveness probe (200 JSON, no database access)
 //!
 //! The 303 target is an absolute ``{reader_url}/manage.html`` URL (``READER_URL``
@@ -69,8 +74,9 @@ use serde::Serialize;
 
 use crate::ai::AiPanel;
 use crate::converter::ConverterClient;
-use crate::orchestrator::{DocumentError, Pipeline, PipelineError, WebFetcher};
+use crate::orchestrator::{digest_hex, DocumentError, Pipeline, PipelineError, WebFetcher};
 use crate::site_coord::{BookCoordinator, BuildError};
+use crate::stash::UploadStash;
 
 // --- Request/response models ---------------------------------------------------
 //
@@ -259,6 +265,24 @@ fn manage_redirect(settings: &Settings) -> Response {
         .into_response()
 }
 
+/// The replacement a duplicate page offers.
+///
+/// A browser will not repopulate a `<input type="file">`, so the page cannot
+/// simply re-send the upload it just rejected. The bytes are therefore held
+/// briefly by [`UploadStash`] under `key`, and the form posts that key to the
+/// stored item's own replace endpoint, which hands them back.
+struct ReplaceOffer {
+    /// The stored item's replace endpoint, relative so that the form posts to
+    /// whatever origin served the page (the reader's `/api/` proxy in a
+    /// deployment, the backend itself in a test).
+    action: String,
+    /// The hidden field the form posts back. An upload carries the stash key
+    /// that recovers its bytes; an article carries the URL, which the browser
+    /// can resend on its own and so needs no stash at all.
+    field: &'static str,
+    value: String,
+}
+
 /// A short human label for an error status, used as the page heading.
 fn status_label(status: StatusCode) -> &'static str {
     match status {
@@ -267,6 +291,7 @@ fn status_label(status: StatusCode) -> &'static str {
         StatusCode::PAYLOAD_TOO_LARGE => "Upload too large",
         StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported format",
         StatusCode::CONFLICT => "Already in the library",
+        StatusCode::GONE => "Replacement expired",
         StatusCode::NOT_FOUND => "Not found",
         StatusCode::BAD_GATEWAY => "Converter unavailable",
         StatusCode::INTERNAL_SERVER_ERROR => "Internal error",
@@ -282,6 +307,10 @@ fn status_label(status: StatusCode) -> &'static str {
 /// ``theme/style.css``) so the page matches the site, and links back to
 /// ``manage.html`` — plus, for a duplicate, to the item that is already stored.
 ///
+/// A duplicate can also carry a [`ReplaceOffer`], which turns the page into the
+/// one action that was impossible from a plain form: overwriting the stored
+/// item with the upload that was just rejected.
+///
 /// The stylesheet href is absolute (``{reader_url}/theme/style.css``) because
 /// this page is served from the API origin, not from the book root. Rendering
 /// is self-contained on purpose: an error response must not involve the site
@@ -291,6 +320,7 @@ fn html_error(
     status: StatusCode,
     message: &str,
     existing_reader_url: Option<&str>,
+    replace: Option<&ReplaceOffer>,
 ) -> Response {
     let manage = format!("{}/manage.html", settings.reader_url);
     let mut body = format!(
@@ -303,6 +333,26 @@ fn html_error(
             "\n<p>It is already published as <a href=\"{}{}\">that item</a>.</p>",
             settings.reader_url,
             crate::sitegen::html_escape(existing)
+        ));
+    }
+    if let Some(offer) = replace {
+        // Said plainly, because replacing removes the stored item before the
+        // new copy is ingested: a replacement that then fails does not leave
+        // the library as it was.
+        body.push_str(
+            "
+<p>Replacing it removes the item above and stores this upload in its place. \
+The replacement is ingested again, so it may land on a different address.</p>",
+        );
+        body.push_str(&format!(
+            "
+<form method=\"post\" action=\"{}\">
+  <input type=\"hidden\" name=\"{}\" value=\"{}\">
+  <input type=\"submit\" value=\"Replace the existing item\">
+</form>",
+            crate::sitegen::html_escape(&offer.action),
+            offer.field,
+            crate::sitegen::html_escape(&offer.value),
         ));
     }
     body.push_str(&format!("\n<p><a href=\"{manage}\">Back to Manage</a></p>"));
@@ -333,6 +383,29 @@ fn html_error(
         .into_response()
 }
 
+/// Stash a rejected upload and describe how the duplicate page can replace the
+/// stored item with it.
+///
+/// `None` when the upload is larger than the whole stash, in which case the
+/// page offers no replacement rather than one that could not work.
+fn offer_replace(
+    stash: &UploadStash,
+    bytes: &[u8],
+    slug: &str,
+    filename: Option<&str>,
+    action: &str,
+) -> Option<ReplaceOffer> {
+    let key = digest_hex(bytes);
+    if !stash.put(&key, slug, filename, bytes.to_vec()) {
+        return None;
+    }
+    Some(ReplaceOffer {
+        action: action.to_string(),
+        field: "key",
+        value: key,
+    })
+}
+
 /// The error answer for a form-capable request.
 ///
 /// Programmatic clients (curl, the bot) keep the documented JSON ``detail``
@@ -347,7 +420,7 @@ fn request_error(
     existing_reader_url: Option<&str>,
 ) -> Response {
     if wants_html(headers) {
-        html_error(settings, status, message, existing_reader_url)
+        html_error(settings, status, message, existing_reader_url, None)
     } else {
         detail(status, message)
     }
@@ -514,6 +587,38 @@ fn url_from_request(
     }
 }
 
+/// The value of a plain HTML form field; the last one sent wins.
+fn form_field(body: &[u8], name: &str) -> Option<String> {
+    crate::web_fetch::parse_urlencoded_form(body)
+        .iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.is_empty())
+}
+
+/// Report a replacement whose ingestion failed after the stored item was
+/// already removed.
+///
+/// The status follows the underlying cause, but the message has to say that the
+/// item is gone: a status code cannot convey that, and it is the part a caller
+/// cannot infer. Being blunt here is the point.
+fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineError) -> Response {
+    let status = match exc {
+        PipelineError::Paper(_) | PipelineError::Document(_) | PipelineError::Web(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    request_error(
+        headers,
+        settings,
+        status,
+        &format!("the stored item was removed but the replacement failed: {exc}"),
+        None,
+    )
+}
+
 // --- multipart parsing ----------------------------------------------------------
 
 /// Extract the boundary parameter from a ``multipart/form-data`` content type.
@@ -657,6 +762,7 @@ struct AppState {
     settings: Settings,
     db: Arc<Database>,
     pipeline: Arc<Pipeline>,
+    stash: Arc<UploadStash>,
 }
 
 /// The built application: router plus the handles the startup sequence and
@@ -707,6 +813,9 @@ pub fn create_app(
         settings: settings.clone(),
         db: Arc::clone(&db),
         pipeline: Arc::clone(&pipeline),
+        stash: Arc::new(UploadStash::new(
+            settings.max_upload_mb.saturating_mul(1024 * 1024) as usize,
+        )),
     };
 
     // No body limit anywhere: every endpoint reads the whole body first and
@@ -717,6 +826,7 @@ pub fn create_app(
         .route("/api/papers/{slug}", get(get_paper).delete(delete_paper))
         .route("/api/papers/{slug}/rename", post(rename_paper))
         .route("/api/papers/{slug}/delete", post(form_delete_paper))
+        .route("/api/papers/{slug}/replace", post(form_replace_paper))
         .route("/api/documents", get(list_documents))
         .route("/api/documents/upload", post(upload_document))
         .route(
@@ -725,10 +835,12 @@ pub fn create_app(
         )
         .route("/api/documents/{slug}/rename", post(rename_document))
         .route("/api/documents/{slug}/delete", post(form_delete_document))
+        .route("/api/documents/{slug}/replace", post(form_replace_document))
         .route("/api/web", get(list_web).post(publish_web))
         .route("/api/web/{slug}", get(get_web).delete(delete_web))
         .route("/api/web/{slug}/rename", post(rename_web))
         .route("/api/web/{slug}/delete", post(form_delete_web))
+        .route("/api/web/{slug}/replace", post(form_replace_web))
         .route("/health", get(health))
         .route("/api/system/status", get(system_status))
         .route("/api/system/ai", get(get_ai).post(post_ai))
@@ -826,9 +938,16 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
     }
 
     let pipeline = state.pipeline;
-    let outcome = tokio::task::spawn_blocking(move || pipeline.process_paper(&data)).await;
-    let outcome = match outcome {
-        Ok(result) => result,
+    // The upload is handed back rather than dropped: a duplicate answer needs
+    // its bytes to stash for a possible replacement, and copying a PDF just to
+    // keep it around would be wasteful.
+    let (outcome, data) = match tokio::task::spawn_blocking(move || {
+        let outcome = pipeline.process_paper(&data);
+        (outcome, data)
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(_) => return request_internal_error(&headers, &state.settings),
     };
     match outcome {
@@ -852,11 +971,19 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
             );
             let reader_url = format!("/papers/{}.html", existing.slug);
             if wants_html(&headers) {
+                let replace = offer_replace(
+                    &state.stash,
+                    &data,
+                    &existing.slug,
+                    None,
+                    &format!("/api/papers/{}/replace", existing.slug),
+                );
                 return html_error(
                     &state.settings,
                     StatusCode::CONFLICT,
                     &detail,
                     Some(&reader_url),
+                    replace.as_ref(),
                 );
             }
             json(
@@ -871,11 +998,19 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
             let detail = format!("an identical PDF is already stored as {}", existing.slug);
             let reader_url = format!("/papers/{}.html", existing.slug);
             if wants_html(&headers) {
+                let replace = offer_replace(
+                    &state.stash,
+                    &data,
+                    &existing.slug,
+                    None,
+                    &format!("/api/papers/{}/replace", existing.slug),
+                );
                 return html_error(
                     &state.settings,
                     StatusCode::CONFLICT,
                     &detail,
                     Some(&reader_url),
+                    replace.as_ref(),
                 );
             }
             json(
@@ -1015,6 +1150,57 @@ async fn form_delete_paper(
     }
 }
 
+/// Replace a stored paper with an upload that was rejected as a duplicate.
+///
+/// The bytes come back out of the stash rather than the request, because the
+/// page offering this button cannot resend the file. The replacement removes
+/// the stored item before ingesting, so a failure afterwards is reported as
+/// what it is rather than passing for an ordinary rejected upload.
+async fn form_replace_paper(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(key) = form_field(&body, "key") else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "expected a form field 'key' naming the stashed upload",
+            None,
+        );
+    };
+    let Some(stashed) = state.stash.take(&key) else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::GONE,
+            "that upload is no longer held here; upload it again to replace the item",
+            None,
+        );
+    };
+    let pipeline = state.pipeline;
+    let outcome =
+        tokio::task::spawn_blocking(move || pipeline.replace_paper(&stashed.bytes, &slug)).await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return request_internal_error(&headers, &state.settings),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(
+                StatusCode::CREATED,
+                paper_response(&outcome.paper, outcome.has_summary),
+            )
+        }
+        Err(exc) => replacement_failed(&headers, &state.settings, &exc),
+    }
+}
+
 // --- Document handlers ----------------------------------------------------------------
 
 async fn list_documents(State(state): State<AppState>) -> Response {
@@ -1061,10 +1247,15 @@ async fn upload_document(
     }
 
     let pipeline = state.pipeline;
-    let outcome =
-        tokio::task::spawn_blocking(move || pipeline.process_document(&filename, &data)).await;
-    let outcome = match outcome {
-        Ok(result) => result,
+    // Handed back rather than dropped, as for a paper upload: a duplicate
+    // answer needs the bytes and the name to offer a replacement.
+    let (outcome, filename, data) = match tokio::task::spawn_blocking(move || {
+        let outcome = pipeline.process_document(&filename, &data);
+        (outcome, filename, data)
+    })
+    .await
+    {
+        Ok(triple) => triple,
         Err(_) => return request_internal_error(&headers, &state.settings),
     };
     match outcome {
@@ -1081,11 +1272,19 @@ async fn upload_document(
             );
             let reader_url = format!("/documents/{}.html", existing.slug);
             if wants_html(&headers) {
+                let replace = offer_replace(
+                    &state.stash,
+                    &data,
+                    &existing.slug,
+                    Some(filename.as_str()),
+                    &format!("/api/documents/{}/replace", existing.slug),
+                );
                 return html_error(
                     &state.settings,
                     StatusCode::CONFLICT,
                     &detail,
                     Some(&reader_url),
+                    replace.as_ref(),
                 );
             }
             json(
@@ -1276,6 +1475,55 @@ async fn form_delete_document(
     }
 }
 
+/// Replace a stored document with an upload that was rejected as a duplicate.
+/// See [`form_replace_paper`] for the stash and the failure semantics.
+async fn form_replace_document(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(key) = form_field(&body, "key") else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "expected a form field 'key' naming the stashed upload",
+            None,
+        );
+    };
+    let Some(stashed) = state.stash.take(&key) else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::GONE,
+            "that upload is no longer held here; upload it again to replace the item",
+            None,
+        );
+    };
+    let Some(filename) = stashed.filename.clone() else {
+        return request_internal_error(&headers, &state.settings);
+    };
+    let pipeline = state.pipeline;
+    let outcome = tokio::task::spawn_blocking(move || {
+        pipeline.replace_document(&filename, &stashed.bytes, &slug)
+    })
+    .await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return request_internal_error(&headers, &state.settings),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(StatusCode::CREATED, document_response(&outcome.document))
+        }
+        Err(exc) => replacement_failed(&headers, &state.settings, &exc),
+    }
+}
+
 async fn list_web(State(state): State<AppState>) -> Response {
     let db = state.db;
     let rows = tokio::task::spawn_blocking(move || db.list_webs()).await;
@@ -1334,6 +1582,11 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
                     StatusCode::CONFLICT,
                     &detail,
                     Some(&reader_url),
+                    Some(&ReplaceOffer {
+                        action: format!("/api/web/{}/replace", existing.slug),
+                        field: "url",
+                        value: existing.url.clone(),
+                    }),
                 );
             }
             json(
@@ -1476,6 +1729,44 @@ async fn form_delete_web(
             None,
         ),
         _ => request_internal_error(&headers, &state.settings),
+    }
+}
+
+/// Replace a stored web article by fetching its URL again.
+///
+/// Unlike an upload this needs no stash: the form posts the URL back, so the
+/// bytes were never the problem. See [`form_replace_paper`] for the failure
+/// semantics.
+async fn form_replace_web(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(url) = form_field(&body, "url") else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "expected a form field 'url'",
+            None,
+        );
+    };
+    let pipeline = state.pipeline;
+    let outcome =
+        tokio::task::spawn_blocking(move || pipeline.replace_web_article(&url, &slug)).await;
+    let outcome = match outcome {
+        Ok(result) => result,
+        Err(_) => return request_internal_error(&headers, &state.settings),
+    };
+    match outcome {
+        Ok(outcome) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            json(StatusCode::CREATED, web_response(&outcome.web))
+        }
+        Err(exc) => replacement_failed(&headers, &state.settings, &exc),
     }
 }
 
@@ -1867,6 +2158,7 @@ mod tests {
             &settings,
             StatusCode::BAD_REQUEST,
             "could not read <script>alert(1)</script>",
+            None,
             None,
         );
         let body = body_text(response).await;

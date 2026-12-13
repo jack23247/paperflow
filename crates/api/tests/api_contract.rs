@@ -339,6 +339,184 @@ async fn duplicate_bytes_409_is_html_for_a_browser_form() {
     assert!(body.contains("/manage.html"));
 }
 
+/// The value of a hidden input, so a test can play the part of the browser
+/// pressing a button on a page the backend rendered.
+fn hidden_field(html: &str, name: &str) -> Option<String> {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = html.find(&marker)? + marker.len();
+    let end = start + html[start..].find('"')?;
+    Some(html[start..end].to_string())
+}
+
+/// Upload a duplicate from the management page and return the conflict page.
+async fn duplicate_page(api: &axum::Router, pdf: &[u8]) -> String {
+    let mut request = upload_request(pdf, "again.pdf");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(api, request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn a_duplicate_page_offers_to_replace_the_stored_item() {
+    // A browser will not repopulate a file input, so the only way to offer an
+    // overwrite from a zero-JS page is to hold the bytes and post a key back.
+    let (_temp, api) = setup(None);
+    let lines = ["Replace Me", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let (status, _headers, body) = upload(&api.router, &pdf, "paper.pdf").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let page = duplicate_page(&api.router, &pdf).await;
+    assert!(page.contains("Replace the existing item"));
+    assert!(
+        page.contains(&format!("/api/papers/{slug}/replace")),
+        "the form must post to the stored item's own endpoint"
+    );
+    let key = hidden_field(&page, "key").expect("the page carries a stash key");
+    assert!(!key.is_empty());
+    // The page has to be honest that replacing removes the stored item.
+    assert!(page.contains("removes the item above"));
+}
+
+#[tokio::test]
+async fn pressing_replace_stores_the_upload_that_was_rejected() {
+    let (_temp, api) = setup(None);
+    let lines = ["Press Replace", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let (status, _headers, body) = upload(&api.router, &pdf, "paper.pdf").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let page = duplicate_page(&api.router, &pdf).await;
+    let key = hidden_field(&page, "key").expect("a stash key");
+
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            &format!("/api/papers/{slug}/replace"),
+            &[("key", key.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // One paper in, one paper out: the replacement replaced.
+    let (_status, _headers, body) =
+        send(&api.router, empty_request(Method::GET, "/api/papers")).await;
+    let papers = json_body(&body);
+    assert_eq!(papers.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_replacement_key_works_only_once() {
+    // Single use keeps a stale page from re-running an ingestion, and stops an
+    // entry lingering past its TTL.
+    let (_temp, api) = setup(None);
+    let lines = ["Use Me Once", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let (status, _headers, body) = upload(&api.router, &pdf, "paper.pdf").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let page = duplicate_page(&api.router, &pdf).await;
+    let key = hidden_field(&page, "key").expect("a stash key");
+
+    let first = send(
+        &api.router,
+        form_request(
+            &format!("/api/papers/{slug}/replace"),
+            &[("key", key.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(first.0, StatusCode::CREATED);
+
+    let second = send(
+        &api.router,
+        form_request(
+            &format!("/api/papers/{slug}/replace"),
+            &[("key", key.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(second.0, StatusCode::GONE, "the key is spent");
+}
+
+#[tokio::test]
+async fn replacing_without_a_stashed_upload_says_so() {
+    let (_temp, api) = setup(None);
+    let (status, _headers, body) = send(
+        &api.router,
+        form_request(
+            "/api/papers/never-stored/replace",
+            &[("key", "not-a-real-key")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(json_body(&body)["detail"]
+        .as_str()
+        .unwrap()
+        .contains("upload it again"));
+}
+
+#[tokio::test]
+async fn a_duplicate_article_page_posts_the_url_back() {
+    // An article needs no stash: the URL is text, so the browser can resend it.
+    let (_temp, api) = setup(Some(Arc::new(ArticleFetcher)));
+    let url = "https://example.com/replace-me";
+    let (_status, _headers, body) = send(
+        &api.router,
+        json_request(Method::POST, "/api/web", json!({"url": url})),
+    )
+    .await;
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let mut request = form_request("/api/web", &[("url", url)]);
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Replace the existing item"));
+    assert!(page.contains(&format!("/api/web/{slug}/replace")));
+    assert_eq!(
+        hidden_field(&page, "url").as_deref(),
+        Some(url),
+        "the form re-posts the URL rather than a stash key"
+    );
+}
+
+#[tokio::test]
+async fn replacing_an_article_fetches_it_again() {
+    let (_temp, api) = setup(Some(Arc::new(ArticleFetcher)));
+    let url = "https://example.com/replace-again";
+    let (_status, _headers, body) = send(
+        &api.router,
+        json_request(Method::POST, "/api/web", json!({"url": url})),
+    )
+    .await;
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(&format!("/api/web/{slug}/replace"), &[("url", url)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_status, _headers, body) = send(&api.router, empty_request(Method::GET, "/api/web")).await;
+    assert_eq!(json_body(&body).as_array().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn non_pdf_upload_is_400() {
     // The management form's `accept` attribute is advisory, so the backend
@@ -805,6 +983,41 @@ async fn document_duplicate_bytes_409() {
         upload_document(&api.router, b"# Notes, revised\n", "notes.md").await;
     assert_eq!(status, StatusCode::CREATED);
     assert_ne!(json_body(&body)["slug"], slug);
+}
+
+#[tokio::test]
+async fn replacing_a_duplicate_document_keeps_its_name() {
+    // A document re-ingest needs the uploaded file's name for the format check
+    // and the title fallback, and neither survives in the stored record, so the
+    // stash carries it alongside the bytes.
+    let (_temp, api) = setup(None);
+    let (status, _headers, body) = upload_document(&api.router, b"# Notes\n", "notes.md").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    let mut request = document_upload_request(b"# Notes\n", "copy.md");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Replace the existing item"));
+    let key = hidden_field(&page, "key").expect("a stash key");
+
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            &format!("/api/documents/{slug}/replace"),
+            &[("key", key.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_status, _headers, body) =
+        send(&api.router, empty_request(Method::GET, "/api/documents")).await;
+    assert_eq!(json_body(&body).as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

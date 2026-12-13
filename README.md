@@ -75,6 +75,15 @@ the reason and a link back to the management page (and, for a duplicate, to the
 item that is already stored). There is no separate administrative application
 or client-side progress bar.
 
+A duplicate can be overwritten from that page. A browser will not repopulate a
+file input, so the rejected upload's bytes are held in memory for half an hour
+under a cap of one upload's worth, and the page posts a key back to
+`/api/{papers,documents,web}/{slug}/replace`; an article re-posts its URL, which
+needs no stash. A replacement removes the stored item and ingests the new copy
+through the normal pipeline, so it may land on a different address, and a
+replacement whose ingestion fails says so rather than looking like an ordinary
+rejection. Pressing the button twice is refused: a key works once.
+
 ### 4. Technical constraints
 
 - All generated pages must be usable without JavaScript.
@@ -135,6 +144,14 @@ reader's nginx proxies to the backend — no API base URL configuration is
 needed. JSON clients without `Accept: text/html` receive normal JSON
 responses.
 
+An ingestion finishes inside the one request that started it, so the proxy's
+timeouts are set to 900 s rather than nginx's 60 s default: the backend's own
+slowest step is capped at 900 s, and a proxy that gave up first turned a slow
+but successful upload into a 504 while the paper was published anyway. A
+gateway failure that still happens (a backend restart, or something slower
+than 900 s) answers with the themed `50x.html` the backend generates into the
+book, which says the item may well have been published regardless.
+
 Duplicate and failed submissions are visible in the browser: the API answers a
 form post (`Accept: text/html`) with a themed error page reusing the book's
 stylesheet, while keeping the documented status code. Programmatic clients keep
@@ -194,14 +211,17 @@ a control surface for someone who may not talk to the bot.
 | Method | Endpoint | Purpose |
 |---|---|---|
 | POST | `/api/papers/upload` | Upload PDF (409 on a duplicate DOI or identical bytes) |
+| POST | `/api/papers/{slug}/replace` | Overwrite a paper with a stashed duplicate (410 once the key is spent) |
 | GET | `/api/papers` | List papers |
 | DELETE | `/api/papers/{slug}` | Delete paper |
 | POST | `/api/documents/upload` | Upload document (409 on identical bytes) |
+| POST | `/api/documents/{slug}/replace` | Overwrite a document with a stashed duplicate |
 | GET | `/api/documents` | List documents |
 | GET | `/api/documents/{slug}` | Retrieve document |
 | DELETE | `/api/documents/{slug}` | Delete document |
 | POST | `/api/documents/{slug}/rename` | Rename document |
 | POST | `/api/web` | Ingest article URL |
+| POST | `/api/web/{slug}/replace` | Overwrite an article by fetching its URL again |
 | GET | `/api/web` | List articles |
 | DELETE | `/api/web/{slug}` | Delete article |
 | GET | `/api/system/status` | Pipeline health, storage and build status |

@@ -612,6 +612,26 @@ impl Pipeline {
         })
     }
 
+    /// Overwrite a paper: remove the stored item, then ingest these bytes.
+    ///
+    /// This is the replacement the duplicate page offers. It composes the two
+    /// operations that already exist instead of growing a third ingest path,
+    /// so the new item still goes through dedup, the LLM passes and the staged
+    /// build. Two consequences of that composition are worth stating: the
+    /// slug comes from the new item's own metadata, so a replacement can land
+    /// on a different URL, and the removal is committed before the ingestion
+    /// begins, so an ingestion that then fails leaves the paper removed rather
+    /// than untouched. The API reports that failure explicitly instead of
+    /// letting it pass for an ordinary rejected upload.
+    pub fn replace_paper(
+        &self,
+        pdf_bytes: &[u8],
+        existing_slug: &str,
+    ) -> Result<PaperOutcome, PipelineError> {
+        self.delete_paper(existing_slug)?;
+        self.process_paper(pdf_bytes)
+    }
+
     /// Remove a paper from the book and the database. `Ok(false)` when unknown.
     pub fn delete_paper(&self, slug: &str) -> Result<bool, PipelineError> {
         let Some((paper, had_summary)) = self.db.get_paper_with_summary(slug)? else {
@@ -764,6 +784,18 @@ impl Pipeline {
             web,
             reader_url: format!("/web/{slug}.html"),
         })
+    }
+
+    /// Overwrite a web article: remove the stored item, then fetch and publish
+    /// the URL again. See [`Pipeline::replace_paper`] for what composing the
+    /// two existing operations implies.
+    pub fn replace_web_article(
+        &self,
+        url: &str,
+        existing_slug: &str,
+    ) -> Result<WebOutcome, PipelineError> {
+        self.delete_web_article(existing_slug)?;
+        self.publish_web_article(url)
     }
 
     /// Remove a web article from the book and the database. `Ok(false)` when unknown.
@@ -971,6 +1003,19 @@ impl Pipeline {
         })
     }
 
+    /// Overwrite a document: remove the stored item, then ingest these bytes.
+    /// See [`Pipeline::replace_paper`] for what composing the two existing
+    /// operations implies.
+    pub fn replace_document(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        existing_slug: &str,
+    ) -> Result<DocumentOutcome, PipelineError> {
+        self.delete_document(existing_slug)?;
+        self.process_document(filename, bytes)
+    }
+
     /// Remove a document from the book and the database. `Ok(false)` when
     /// unknown.
     pub fn delete_document(&self, slug: &str) -> Result<bool, PipelineError> {
@@ -1157,7 +1202,11 @@ impl Pipeline {
 }
 
 /// SHA-256 hex digest of an uploaded byte stream, the `content_digests` key.
-fn digest_hex(bytes: &[u8]) -> String {
+///
+/// Also the key the API stashes a rejected upload under, so that a duplicate
+/// page can offer to replace the stored item without the browser having to
+/// send the bytes a second time.
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
