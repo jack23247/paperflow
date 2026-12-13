@@ -747,4 +747,31 @@ mod tests {
         assert!(html.contains("<table>"), "got: {html}");
         assert!(html.contains("<td>1</td>"));
     }
+
+    #[test]
+    fn the_cleanup_disclosure_link_resolves_in_the_rendered_page() {
+        // The disclaimer links to the summary at the end of the page, and the
+        // summary's heading is raw HTML: comrak derives no ids from headings,
+        // so this is what proves the anchor reaches the page and the link
+        // resolves against it rather than rotting into a dead "#".
+        let gen = SiteGenerator::new();
+        let summary = crate::md_clean::cleanup_summary("a\nfurniture\n", "a\n")
+            .expect("the pass removed furniture");
+        let markdown = format!(
+            "## Full Text\n\n{}\n\nBody text.\n\n{}\n",
+            crate::md_clean::cleanup_disclaimer(),
+            summary
+        );
+        let html = comrak::markdown_to_html(&markdown, &gen.options);
+        assert!(
+            html.contains(&format!("href=\"#{}\"", crate::md_clean::NOTICE_ID)),
+            "no link in: {html}"
+        );
+        assert!(
+            html.contains(&format!("id=\"{}\"", crate::md_clean::NOTICE_ID)),
+            "no anchor target in: {html}"
+        );
+        // The heading text is the link's destination, not an omission comment.
+        assert!(html.contains(">Summary of changes</h3>"), "got: {html}");
+    }
 }

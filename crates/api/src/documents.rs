@@ -81,7 +81,7 @@ pub fn build_document_markdown(document: &DocumentRecord, body_markdown: &str) -
     lines.push(String::new());
     lines.push(body_markdown.trim_end().to_string());
     lines.push(String::new());
-    lines.join("\n")
+    paperflow_core::text::strip_unicode(&lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -133,5 +133,22 @@ mod tests {
         // The body is stored as-is (only trailing whitespace normalized).
         assert!(md.contains("# Inside\n\nBody text.\n"), "{md}");
         assert!(md.ends_with("Body text.\n"), "{md}");
+    }
+
+    #[test]
+    fn markdown_strips_unicode() {
+        let doc = DocumentRecord {
+            slug: "my-notes".into(),
+            title: "My “Notes”—2026".into(),
+            format: "md".into(),
+            markdown_path: "documents/my-notes.md".into(),
+            created_at: "2026-06-01T12:34:56Z".into(),
+        };
+        // Converted documents arrive from markitdown, which leaves ligatures
+        // and typographic quotes behind.
+        let md = build_document_markdown(&doc, "# Inside\n\nBody text…\n\n\n");
+        assert!(md.starts_with("# My \"Notes\"-2026\n\n"), "{md}");
+        assert!(md.contains("Body text...\n"), "{md}");
+        assert!(md.is_ascii(), "generated Markdown should be ASCII: {md}");
     }
 }

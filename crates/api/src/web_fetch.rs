@@ -450,7 +450,7 @@ pub fn build_web_markdown(web: &WebRecord, body_markdown: &str) -> String {
         body
     });
     lines.push(String::new());
-    lines.join("\n")
+    paperflow_core::text::strip_unicode(&lines.join("\n"))
 }
 
 /// Collapse 3+ newlines into exactly two (Python `re.sub(r"\n{3,}", "\n\n", ...)`).
@@ -522,6 +522,21 @@ mod tests {
         );
         assert_eq!(fallback_title("https://example.com/"), "example.com");
         assert_eq!(fallback_title("https://example.com/a%20b"), "a b");
+    }
+
+    #[test]
+    fn web_markdown_strips_unicode() {
+        let web = WebRecord {
+            slug: "my-post".to_string(),
+            url: "https://example.com/my-post".to_string(),
+            title: "A “curly” title—2026".to_string(),
+            markdown_path: "web/my-post.md".to_string(),
+            created_at: "2026-01-02T03:04:05Z".to_string(),
+        };
+        let md = build_web_markdown(&web, "Body with a\u{200b} zero\u{200b} width space");
+        assert!(md.starts_with("# A \"curly\" title-2026\n"), "{md}");
+        assert!(md.contains("Body with a zero width space"), "{md}");
+        assert!(md.is_ascii(), "generated Markdown should be ASCII: {md}");
     }
 
     #[test]

@@ -37,7 +37,7 @@ use crate::documents::{
     build_document_markdown, document_title, extension_of, is_document_extension, is_native,
     DOCUMENT_EXTENSIONS,
 };
-use crate::md_clean::MarkdownCleaner;
+use crate::md_clean::{self, MarkdownCleaner};
 use crate::meta_repair::{weak_fields, MetadataRepairer};
 use crate::pdf_extract::{build_paper_markdown, PdfDoc};
 use crate::site_coord::{update_summary_md, BookCoordinator, BuildError};
@@ -529,9 +529,13 @@ impl Pipeline {
         // 5. Optional LLM cleanup of the extracted Markdown body (may be
         //    slow; still outside the lock). A failed or suspicious reply
         //    keeps the raw body, so cleanup can never lose or alter content.
+        //    When it does adjust the body, the notice measured against the
+        //    original is published under the full text.
+        let mut cleanup_notice = None;
         if self.pass_enabled(AiPass::MarkdownCleanup) {
             if let Some(cleaner) = &self.cleaner {
                 if let Some(cleaned) = cleaner.clean(&body_markdown) {
+                    cleanup_notice = md_clean::cleanup_summary(&body_markdown, &cleaned);
                     body_markdown = cleaned;
                 } else {
                     tracing::warn!("Paper {base_slug} published with raw Markdown");
@@ -592,6 +596,7 @@ impl Pipeline {
                         &body_markdown,
                         summary.as_deref(),
                         &paper.created_at,
+                        cleanup_notice.as_deref(),
                     ),
                 )?;
                 self.build_and_commit(&work, &format!("paper {slug}"))

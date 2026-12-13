@@ -513,6 +513,12 @@ fn cleaner_replaces_body_markdown() {
     );
     assert!(md.contains("Zeta cleaned sentinel line."));
     assert!(!md.contains("Zeta raw sentinel line."));
+    // The adjustment is disclosed under the full text, with measured counts.
+    assert!(md.contains("adjusted by an AI model"), "{md}");
+    assert!(md.contains("](#model-changes)"), "{md}");
+    assert!(md.contains("id=\"model-changes\""), "{md}");
+    assert!(md.contains("- 1 line removed"), "{md}");
+    assert!(md.contains("- 1 line added"), "{md}");
 }
 
 #[test]
@@ -537,6 +543,9 @@ fn cleaner_failure_keeps_raw_body_markdown() {
     );
     assert!(md.contains("Zeta raw sentinel line."));
     assert!(!md.contains("Zeta cleaned sentinel line."));
+    // Nothing was adjusted, so there is nothing to disclose.
+    assert!(!md.contains("adjusted by an AI model"), "{md}");
+    assert!(!md.contains("Summary of changes"), "{md}");
 }
 
 #[test]

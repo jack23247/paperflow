@@ -53,7 +53,7 @@ fn markdown_body_embedded_in_paper_markdown() {
     let doc = PdfDoc::open(&pdf).unwrap();
     let body = doc.extract_markdown().unwrap();
     let meta = doc.extract_metadata().unwrap();
-    let paper_md = build_paper_markdown(&meta, &body, None, "2026-11-09T00:00:00Z");
+    let paper_md = build_paper_markdown(&meta, &body, None, "2026-11-09T00:00:00Z", None);
     assert!(paper_md.contains("## Full Text"));
     assert!(paper_md
         .split("## Full Text")
@@ -131,6 +131,7 @@ fn build_paper_markdown_structure() {
         "Body text here.",
         Some("A brief summary."),
         "2026-11-09T00:00:00Z",
+        None,
     );
     assert!(md.starts_with("# Sample Paper"));
     assert!(md.contains("| Authors | A. One, B. Two |"));
@@ -156,7 +157,7 @@ fn build_paper_markdown_escapes_html_in_metadata_fields() {
         venue: "<i>V</i>".to_string(),
         doi: "10.1000/<x>".to_string(),
     };
-    let md = build_paper_markdown(&meta, "Body", None, "2026-11-09T00:00:00Z");
+    let md = build_paper_markdown(&meta, "Body", None, "2026-11-09T00:00:00Z", None);
     assert!(md.starts_with("# &lt;b&gt;Evil&lt;/b&gt; Paper"));
     assert!(md.contains("| Authors | &lt;script&gt;x&lt;/script&gt; |"));
     assert!(md.contains("| Year | 2026&gt;2025 |"));
@@ -172,7 +173,7 @@ fn no_summary_omits_section() {
         title: "Plain".to_string(),
         ..Default::default()
     };
-    let md = build_paper_markdown(&meta, "text", None, "2026-11-09T00:00:00Z");
+    let md = build_paper_markdown(&meta, "text", None, "2026-11-09T00:00:00Z", None);
     assert!(!md.contains("## Generated Summary"));
     assert!(md.contains("| Authors | Unknown |"));
     assert!(md.contains("| Year | Unknown |"));

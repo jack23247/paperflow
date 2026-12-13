@@ -14,6 +14,7 @@
 //! Any failure or guard violation returns `None` so the raw Markdown publishes
 //! unchanged — cleanup can never lose or alter content.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -161,5 +162,205 @@ impl MarkdownCleaner {
             }
         }
         Some(text)
+    }
+}
+
+/// The anchor [`cleanup_disclaimer`] points at, and the id the summary at the
+/// end of the page carries.
+pub const NOTICE_ID: &str = "model-changes";
+
+/// Content lines of a body: trailing whitespace normalized, blank lines
+/// dropped.
+///
+/// Blank lines carry no text, so counting them would let whitespace churn read
+/// as an adjustment; the cleanup pass also trims its reply, which would
+/// otherwise register as a change on every ingestion.
+fn content_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// How many content lines disappeared and how many appeared, comparing two
+/// bodies as multisets of lines.
+///
+/// A multiset rather than a positional diff because the cleanup contract is
+/// removal-only: the interesting number is `removed`, and a non-zero `added`
+/// means the model wrote something it was told not to, which the notice then
+/// reports instead of hiding.
+fn count_changes(original: &str, cleaned: &str) -> (usize, usize) {
+    let mut before: HashMap<&str, usize> = HashMap::new();
+    for line in content_lines(original) {
+        *before.entry(line).or_default() += 1;
+    }
+    let mut after: HashMap<&str, usize> = HashMap::new();
+    for line in content_lines(cleaned) {
+        *after.entry(line).or_default() += 1;
+    }
+    let removed = before.iter().fold(0usize, |total, (line, count)| {
+        total + count.saturating_sub(after.get(line).copied().unwrap_or(0))
+    });
+    let added = after.iter().fold(0usize, |total, (line, count)| {
+        total + count.saturating_sub(before.get(line).copied().unwrap_or(0))
+    });
+    (removed, added)
+}
+
+fn lines_word(count: usize) -> &'static str {
+    if count == 1 {
+        "line"
+    } else {
+        "lines"
+    }
+}
+
+/// The disclosure published under "Full Text": what the model was instructed
+/// to do, and a link to the measured summary at the very end of the page.
+///
+/// A paper runs to thousands of lines, so this is the half a reader meets
+/// first; the counts sit at the finish and [`NOTICE_ID`] is where they join.
+pub fn cleanup_disclaimer() -> String {
+    format!(
+        "This text was adjusted by an AI model after extraction. It is instructed to remove only \
+         page furniture left over from the PDF layout, such as running headers, footers, page \
+         numbers and duplicated lines, and never to rewrite, reorder, summarize or invent \
+         content. [See the summary of changes at the end.](#{NOTICE_ID})"
+    )
+}
+
+/// The measured summary published at the very end of the page, or `None` when
+/// the cleanup pass adjusted nothing.
+///
+/// The counts are measured by comparing the two bodies rather than asked of the
+/// model. The cleanup prompt requires the reply to be *only* the cleaned
+/// Markdown, so the model cannot also report what it did, and a comparison
+/// cannot be talked into understating.
+///
+/// The heading is raw HTML because the anchor has to reach the page: comrak
+/// does not derive ids from headings, and the site generator renders with raw
+/// HTML enabled. The text is ASCII on purpose, since generated Markdown goes
+/// through [`paperflow_core::text::strip_unicode`], which folds typographic
+/// punctuation.
+pub fn cleanup_summary(original: &str, cleaned: &str) -> Option<String> {
+    let (removed, added) = count_changes(original, cleaned);
+    if removed == 0 && added == 0 {
+        return None;
+    }
+    let mut changes = Vec::new();
+    if removed > 0 {
+        changes.push(format!("- {removed} {} removed", lines_word(removed)));
+    }
+    if added > 0 {
+        changes.push(format!("- {added} {} added", lines_word(added)));
+    }
+    let mut out = vec![
+        format!("<h3 id=\"{NOTICE_ID}\">Summary of changes</h3>"),
+        String::new(),
+        "Measured by comparing the cleaned text with the extracted one, not reported by the \
+         model."
+            .to_string(),
+        String::new(),
+    ];
+    out.extend(changes);
+    Some(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_body_gets_no_summary() {
+        let body = "# Intro\n\nSome text.\n";
+        assert_eq!(cleanup_summary(body, body), None);
+    }
+
+    #[test]
+    fn a_trim_or_blank_line_change_is_not_an_adjustment() {
+        // The pass trims its reply, and blank lines carry no text.
+        let original = "\n\n# Intro\n\nSome text.\n   \n\n";
+        let cleaned = "# Intro\n\nSome text.\n";
+        assert_eq!(cleanup_summary(original, cleaned), None);
+    }
+
+    #[test]
+    fn removed_furniture_is_counted() {
+        let original = "Journal of Testing\n\n# Intro\n\nSome text.\n\n7\n\nPage 8\n";
+        let cleaned = "# Intro\n\nSome text.\n";
+        let summary = cleanup_summary(original, cleaned).expect("a summary");
+        assert!(summary.contains("- 3 lines removed"), "{summary}");
+        assert!(!summary.contains("added"), "{summary}");
+    }
+
+    #[test]
+    fn a_single_line_uses_the_singular() {
+        let summary = cleanup_summary("a\nb\nc", "a\nb").expect("a summary");
+        assert!(summary.contains("- 1 line removed"), "{summary}");
+    }
+
+    #[test]
+    fn added_lines_are_reported_rather_than_hidden() {
+        // Repairing an unclosed code fence adds a line; the summary says so.
+        let summary = cleanup_summary("a\nb", "a\nb\n```").expect("a summary");
+        assert!(summary.contains("- 1 line added"), "{summary}");
+    }
+
+    #[test]
+    fn a_repeated_line_removed_once_is_counted_once() {
+        let original = "dup\ndup\nkept\n";
+        let cleaned = "dup\nkept\n";
+        let summary = cleanup_summary(original, cleaned).expect("a summary");
+        assert!(summary.contains("- 1 line removed"), "{summary}");
+    }
+
+    #[test]
+    fn the_summary_carries_the_anchor_and_stays_ascii() {
+        let summary = cleanup_summary("a\nfurniture\n", "a\n").expect("a summary");
+        // Raw HTML because comrak derives no ids from headings, and the
+        // disclaimer's link has to resolve.
+        assert!(
+            summary.starts_with("<h3 id=\"model-changes\">Summary of changes</h3>\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("Measured by comparing"), "{summary}");
+        assert!(summary.is_ascii(), "the summary must be ASCII: {summary}");
+    }
+
+    #[test]
+    fn the_disclaimer_links_to_the_summary() {
+        let disclaimer = cleanup_disclaimer();
+        assert!(
+            disclaimer.contains(&format!("](#{NOTICE_ID})")),
+            "{disclaimer}"
+        );
+        assert!(
+            disclaimer.contains("adjusted by an AI model"),
+            "{disclaimer}"
+        );
+        assert!(
+            disclaimer.contains("never to rewrite, reorder, summarize or invent content"),
+            "{disclaimer}"
+        );
+        assert!(
+            disclaimer.is_ascii(),
+            "the disclaimer must be ASCII: {disclaimer}"
+        );
+    }
+
+    #[test]
+    fn the_two_halves_agree_on_the_anchor() {
+        // The link and the target are built from one constant; this fails if
+        // either half ever drifts.
+        let disclaimer = cleanup_disclaimer();
+        let summary = cleanup_summary("a\nfurniture\n", "a\n").expect("a summary");
+        assert!(
+            disclaimer.contains(&format!("(#{NOTICE_ID})")),
+            "{disclaimer}"
+        );
+        assert!(
+            summary.contains(&format!("id=\"{NOTICE_ID}\"")),
+            "{summary}"
+        );
     }
 }
