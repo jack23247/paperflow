@@ -355,11 +355,12 @@ impl Pipeline {
     /// until the first upload or sync. Building the default book at startup
     /// makes it immediately available.
     ///
-    /// The entrypoint re-syncs `static/theme` from the image on every boot,
-    /// so after an image upgrade that ships a new theme, the already-built
-    /// `static/book` still carries the old `book/theme` until this check
-    /// rebuilds it. Without the theme comparison, the reader would serve the
-    /// stale CSS until the next content build.
+    /// The entrypoint re-syncs `static/theme` and the image-owned
+    /// `static/src/index.md` from the image on every boot, so after an image
+    /// upgrade that ships a new theme or a new index page, the already-built
+    /// `static/book` still carries the old one until this check rebuilds it.
+    /// Without those comparisons the reader would serve the stale CSS or the
+    /// stale index page until the next content build.
     ///
     /// Failures are logged and swallowed: the first user action builds the
     /// book anyway, and a failed build must never prevent the API from coming
@@ -411,7 +412,8 @@ impl Pipeline {
     ///   than the last build". A missing `book/theme` (older build)
     ///   fingerprints as empty and therefore always triggers a rebuild.
     fn startup_build_note(&self) -> Option<String> {
-        let book = self.coordinator.static_dir().join("book");
+        let static_dir = self.coordinator.static_dir();
+        let book = static_dir.join("book");
         if !book.is_dir() {
             return Some("initial build".to_string());
         }
@@ -422,14 +424,26 @@ impl Pipeline {
             (recorded, Some(current)) => recorded.as_deref() != Some(current.as_str()),
             (_, None) => true,
         };
-        let theme_refresh = theme_fingerprint(&self.coordinator.static_dir().join("theme"))
-            != theme_fingerprint(&book.join("theme"));
-        match (upgrade_refresh, theme_refresh) {
-            (false, false) => None,
-            (true, false) => Some("initial build (upgrade refresh)".to_string()),
-            (false, true) => Some("initial build (theme refresh)".to_string()),
-            (true, true) => Some("initial build (upgrade + theme refresh)".to_string()),
+        let theme_refresh =
+            theme_fingerprint(&static_dir.join("theme")) != theme_fingerprint(&book.join("theme"));
+        let seed_refresh = match read_seed_fingerprint(&self.settings.data_dir) {
+            Some(recorded) => recorded != seed_index_fingerprint(static_dir),
+            None => true,
+        };
+        let mut reasons = Vec::new();
+        if upgrade_refresh {
+            reasons.push("upgrade");
         }
+        if theme_refresh {
+            reasons.push("theme");
+        }
+        if seed_refresh {
+            reasons.push("seed page");
+        }
+        if reasons.is_empty() {
+            return None;
+        }
+        Some(format!("initial build ({} refresh)", reasons.join(" + ")))
     }
 
     // --- paper pipeline ----------------------------------------------------------
@@ -1192,6 +1206,7 @@ impl Pipeline {
                 self.db
                     .insert_build("success", &started, &utc_now_iso(), note)?;
                 record_build_fingerprint(&self.settings.data_dir);
+                record_seed_fingerprint(&self.settings.data_dir, self.coordinator.static_dir());
                 Ok(())
             }
             Err(exc) => {
@@ -1355,6 +1370,49 @@ fn build_fingerprint_path(data_dir: &Path) -> PathBuf {
     data_dir.join("build-fingerprint")
 }
 
+/// The image-owned page under `static/src`, relative to that directory.
+///
+/// It is documentation rather than user content: nothing edits it through the
+/// API, so the entrypoint re-syncs it from the image on every boot the way it
+/// re-syncs the theme. Unlike the theme the book does not carry a copy of the
+/// source, only the page rendered from it, which is why its digest is recorded
+/// separately instead of compared against the book.
+const SEED_INDEX: &str = "src/index.md";
+
+/// Content fingerprint of the image-owned seed pages, sha256 hex.
+///
+/// A page that is missing or unreadable fingerprints as the digest of nothing,
+/// so a seed that appears later counts as a change rather than as a match.
+fn seed_index_fingerprint(static_dir: &Path) -> String {
+    let bytes = fs::read(static_dir.join(SEED_INDEX)).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Path of the recorded seed fingerprint: `<data_dir>/seed-index-fingerprint`.
+fn seed_fingerprint_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("seed-index-fingerprint")
+}
+
+/// The seed fingerprint recorded at the last successful build, if any.
+fn read_seed_fingerprint(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(seed_fingerprint_path(data_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Record the seed fingerprint after a successful build.
+///
+/// Like [`record_build_fingerprint`], only a successful build records: a
+/// failure would otherwise leave the book believed current.
+fn record_seed_fingerprint(data_dir: &Path, static_dir: &Path) {
+    let fingerprint = seed_index_fingerprint(static_dir);
+    if let Err(exc) = fs::write(seed_fingerprint_path(data_dir), &fingerprint) {
+        tracing::warn!("could not record the seed-page fingerprint: {exc}");
+    }
+}
+
 /// The fingerprint recorded at the last successful build, if any.
 fn read_build_fingerprint(data_dir: &Path) -> Option<String> {
     fs::read_to_string(build_fingerprint_path(data_dir))
@@ -1463,6 +1521,55 @@ mod tests {
         assert_eq!(
             read_build_fingerprint(dir.path()).as_deref(),
             Some(binary_fingerprint().unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn seed_fingerprint_detects_changes_to_the_index_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let index = src.join("index.md");
+
+        // A missing page fingerprints as the digest of nothing.
+        let absent = seed_index_fingerprint(dir.path());
+        fs::write(&index, b"# Paperflow\n").unwrap();
+        assert_ne!(absent, seed_index_fingerprint(dir.path()));
+
+        // Identical content fingerprints equal, so a no-op boot stays a no-op.
+        let recorded = seed_index_fingerprint(dir.path());
+        assert_eq!(recorded, seed_index_fingerprint(dir.path()));
+        assert_eq!(recorded.len(), 64);
+
+        // A re-synced page changes the fingerprint.
+        fs::write(&index, b"# Paperflow\n\nRewritten.\n").unwrap();
+        assert_ne!(recorded, seed_index_fingerprint(dir.path()));
+
+        // A page removed again is a change, not a match with "never had one".
+        fs::remove_file(&index).unwrap();
+        assert_ne!(recorded, seed_index_fingerprint(dir.path()));
+    }
+
+    #[test]
+    fn seed_fingerprint_round_trips_through_its_file() {
+        let data = tempfile::tempdir().unwrap();
+        let static_dir = tempfile::tempdir().unwrap();
+        let src = static_dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.md"), b"# Paperflow\n").unwrap();
+
+        assert_eq!(read_seed_fingerprint(data.path()), None);
+        record_seed_fingerprint(data.path(), static_dir.path());
+        assert_eq!(
+            read_seed_fingerprint(data.path()).as_deref(),
+            Some(seed_index_fingerprint(static_dir.path()).as_str())
+        );
+
+        // A seed re-synced after the build no longer matches the record.
+        fs::write(src.join("index.md"), b"# Paperflow\n\nRewritten.\n").unwrap();
+        assert_ne!(
+            read_seed_fingerprint(data.path()).as_deref(),
+            Some(seed_index_fingerprint(static_dir.path()).as_str())
         );
     }
 }

@@ -1225,6 +1225,40 @@ fn initial_book_rebuilds_when_the_recorded_build_fingerprint_is_stale() {
 }
 
 #[test]
+fn initial_book_rebuilds_when_the_seed_index_page_is_newer() {
+    // Image upgrade that ships a new index page: the entrypoint re-syncs
+    // static/src/index.md, but the book only holds the page rendered from it,
+    // so neither the binary nor the theme fingerprint notices. Without the
+    // seed comparison the reader would serve the stale index indefinitely.
+    let h = paper_harness();
+    h.pipeline.ensure_initial_book();
+    let builds_after_first = h.db.recent_builds(100).unwrap().len();
+
+    // Simulate the entrypoint's per-boot re-sync from a newer image.
+    let src = h.settings.static_dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let index = src.join("index.md");
+    fs::write(&index, "# Paperflow\n\nA revised introduction.\n").unwrap();
+
+    h.pipeline.ensure_initial_book();
+
+    let build = h.db.last_build().unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.message, "initial build (seed page refresh)");
+    assert!(
+        read(&h.settings.static_dir.join("book").join("index.html"))
+            .contains("A revised introduction."),
+        "the rebuilt book did not pick up the re-synced index page"
+    );
+
+    h.pipeline.ensure_initial_book(); // seed current -> no-op
+    assert_eq!(
+        h.db.recent_builds(100).unwrap().len(),
+        builds_after_first + 1
+    );
+}
+
+#[test]
 fn initial_book_rebuilds_when_no_build_fingerprint_is_recorded() {
     // The upgrade path onto the mechanism: existing books predate the
     // fingerprint file, so a missing record must refresh them once.

@@ -371,6 +371,13 @@ than leaving it invisible.
 
 Empty storage directories are seeded automatically on first boot.
 
+Two things in `storage/static` are owned by the image rather than by you, and
+are re-synced from it on every boot: `theme/` (the stylesheet and the vendored
+fonts) and `src/index.md`. Neither can be edited through the API, so an
+upgraded image replaces them and the book is rebuilt to match. Everything else
+under `src/` is this instance's own content and is left alone. To change the
+index page, edit `reader/static/src/index.md` and rebuild.
+
 ### Backup and restore
 
 Stop the stack before copying state to avoid concurrent writes:
