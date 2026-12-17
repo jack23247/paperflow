@@ -159,13 +159,32 @@ body {
     text-decoration: underline;
 }
 
-#content code {
+/* Code keeps the body's typeface and size. The user-agent stylesheet targets
+   code and pre directly, and a rule that matches an element beats one whose
+   value it would only inherit, so without this the engine's own monospace face
+   and metrics win and code sits on the page in a second typeface. It shows
+   worst on a reader that is not sent the vendored font at all: there the body
+   falls back too, and body and code land on different faces. */
+#content code,
+#content pre,
+#content pre code {
+    font-family: inherit;
+    font-size: inherit;
     font-style: italic;
 }
 
+/* A shade rather than a border or a second typeface: enough to tell code apart
+   at a glance, light enough that an e-ink panel is not redrawing a heavy block
+   for every listing. Inline code gets a little room so the shade does not hug
+   the glyphs. */
+#content code {
+    padding-inline: 0.25em;
+    background-color: #eeeeee;
+}
+
 #content pre {
-    font-style: italic;
     padding: 0.75em;
+    background-color: #eeeeee;
     overflow-x: auto;
     /* Code keeps its own line structure and scrolls sideways instead of
        wrapping: breaking inside it would misalign what it is showing. */
@@ -173,8 +192,10 @@ body {
     word-wrap: normal;
 }
 
+/* The block already carries the shade, and the inline rule above would
+   otherwise indent the listing inside it. */
 #content pre code {
-    font-style: italic;
+    padding-inline: 0;
 }
 
 #content blockquote {
@@ -249,32 +270,20 @@ body {
 
 /* --- Narrow screens -------------------------------------------------------------
     Phones, small old machines, and anything else offering less than about
-    640px (40em at the browser's default 16px). Two things go wrong at that
-    width, and neither is a matter of taste: justified text in a short column
-    stretches a handful of words across the whole line, and padding that reads
-    as generous on an e-ink panel costs real characters here.
+    640px (40em at the browser's default 16px). Padding that reads as generous
+    on an e-ink panel costs real characters at that width, so it is tightened
+    here. Prose stays justified at every width: hyphens: auto keeps the right
+    edge from going ragged even when the column is short.
 
-    The rule that must hold even where media queries are unknown — a very old
-    engine — is the word wrapping in the base #content rule above, not here.
+    The rule that must hold even where media queries are unknown (a very old
+    engine) is the word wrapping in the base #content rule above, not here.
 
-    40em is deliberately low. An e-ink panel is itself narrow, and dropping
-    below this only ever affects screens too short to justify comfortably;
-    raising it would start changing panels that have room for the justified
-    look the theme is built around. */
+    40em is deliberately low. An e-ink panel is itself narrow; raising this
+    would start changing panels that already have room for the justified look
+    the theme is built around. */
 @media (max-width: 40em) {
     #content {
         padding: 0.75em;
-    }
-
-    /* Justification is the one thing that gets worse, not better, as the
-       column narrows. hyphens: auto still applies, which is what keeps the
-       right edge from going ragged. */
-    #content p,
-    #content li,
-    #content dd,
-    #content dt,
-    #content td {
-        text-align: left;
     }
 
     #menu-bar {
