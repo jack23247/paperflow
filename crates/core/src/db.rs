@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
-use crate::models::{BuildRecord, DigestKind, DocumentRecord, PaperRecord, WebRecord};
+use crate::models::{BuildRecord, DigestKind, DocumentRecord, IngestJob, PaperRecord, WebRecord};
 
 /// Local alias so method signatures read `Result<T>` (errors are [`DbError`]).
 type Result<T> = std::result::Result<T, DbError>;
@@ -96,6 +96,23 @@ CREATE TABLE IF NOT EXISTS content_digests (
 CREATE TABLE IF NOT EXISTS ai_settings (
     pass TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL
+);
+
+-- Additive (queued ingestion): the upload form answers immediately and a
+-- background worker does the work, so the browser needs somewhere to read the
+-- outcome. The uploaded bytes are held in memory and are not durable, so a job
+-- left open across a restart is marked abandoned rather than left refreshing
+-- forever. Existing volumes gain the table on next open. No extra index: the
+-- queue is drained in id order and the table stays small.
+CREATE TABLE IF NOT EXISTS ingest_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT '',
+    result_slug TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -484,6 +501,116 @@ impl Database {
             .query_map(params![limit], build_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    // --- Ingest jobs ----------------------------------------------------------------
+
+    /// Queue an ingestion and return its id. The caller holds the uploaded
+    /// bytes until the worker claims the job.
+    pub fn insert_ingest_job(&self, kind: &str, created_at: &str) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO ingest_jobs (kind, status, created_at) VALUES (?1, 'queued', ?2)",
+            params![kind, created_at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// One job by id, for the page that reports its progress.
+    pub fn ingest_job(&self, id: i64) -> Result<Option<IngestJob>> {
+        let sql = format!("SELECT {INGEST_JOB_COLUMNS} FROM ingest_jobs WHERE id = ?1");
+        Ok(self
+            .lock()
+            .query_row(&sql, params![id], ingest_job_row)
+            .optional()?)
+    }
+
+    /// Claim the oldest queued job and mark it running, or `None` when the
+    /// queue is empty.
+    ///
+    /// The claim is a conditional update rather than a read followed by a
+    /// write, so a job can never be handed to two workers even if a second
+    /// one is ever started.
+    pub fn claim_ingest_job(&self, started_at: &str) -> Result<Option<IngestJob>> {
+        let conn = self.lock();
+        let Some(id) = conn
+            .query_row(
+                "SELECT id FROM ingest_jobs WHERE status = 'queued' ORDER BY id LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let taken = conn.execute(
+            "UPDATE ingest_jobs SET status = 'running', started_at = ?1 \
+             WHERE id = ?2 AND status = 'queued'",
+            params![started_at, id],
+        )?;
+        if taken == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {INGEST_JOB_COLUMNS} FROM ingest_jobs WHERE id = ?1");
+        Ok(Some(conn.query_row(&sql, params![id], ingest_job_row)?))
+    }
+
+    /// Close a job out as `done`, `failed` or `abandoned`.
+    pub fn finish_ingest_job(
+        &self,
+        id: i64,
+        status: &str,
+        finished_at: &str,
+        result_slug: &str,
+        message: &str,
+    ) -> Result<()> {
+        self.lock().execute(
+            "UPDATE ingest_jobs SET status = ?2, finished_at = ?3, result_slug = ?4, \
+             message = ?5 WHERE id = ?1",
+            params![id, status, finished_at, result_slug, message],
+        )?;
+        Ok(())
+    }
+
+    /// The jobs a browser may still be waiting on, newest first.
+    pub fn open_ingest_jobs(&self, limit: i64) -> Result<Vec<IngestJob>> {
+        let sql = format!(
+            "SELECT {INGEST_JOB_COLUMNS} FROM ingest_jobs \
+             WHERE status IN ('queued', 'running') ORDER BY id DESC LIMIT ?1"
+        );
+        Ok(self
+            .lock()
+            .prepare(&sql)?
+            .query_map(params![limit], ingest_job_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Abandon every unfinished job, returning how many.
+    ///
+    /// The uploaded bytes live in memory, so a job whose process went away can
+    /// never run. Saying so beats leaving a status page refreshing forever.
+    pub fn abandon_open_ingest_jobs(&self, finished_at: &str, message: &str) -> Result<usize> {
+        Ok(self.lock().execute(
+            "UPDATE ingest_jobs SET status = 'abandoned', finished_at = ?1, message = ?2 \
+             WHERE status IN ('queued', 'running')",
+            params![finished_at, message],
+        )?)
+    }
+}
+
+const INGEST_JOB_COLUMNS: &str =
+    "id, kind, status, created_at, started_at, finished_at, result_slug, message";
+
+fn ingest_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IngestJob> {
+    Ok(IngestJob {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        status: row.get("status")?,
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+        result_slug: row.get("result_slug")?,
+        message: row.get("message")?,
+    })
 }
 
 fn paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperRecord> {
@@ -632,5 +759,53 @@ mod tests {
             db.find_digest(DigestKind::Document, "abc").unwrap(),
             Some("some-doc".to_string())
         );
+    }
+
+    #[test]
+    fn ingest_jobs_are_claimed_once_and_closed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+
+        assert_eq!(db.claim_ingest_job("t").unwrap(), None);
+        let first = db.insert_ingest_job("paper", "t").unwrap();
+        let second = db.insert_ingest_job("paper", "t").unwrap();
+        assert!(second > first, "jobs are claimed in the order they arrived");
+
+        let claimed = db.claim_ingest_job("t1").unwrap().unwrap();
+        assert_eq!(claimed.id, first);
+        assert_eq!(claimed.status, "running");
+        assert_eq!(claimed.started_at, "t1");
+
+        db.finish_ingest_job(first, "done", "t2", "some-paper", "")
+            .unwrap();
+        let done = db.ingest_job(first).unwrap().unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.result_slug, "some-paper");
+        assert_eq!(done.finished_at, "t2");
+
+        // Only the second is still open, so only it can be claimed.
+        assert_eq!(db.open_ingest_jobs(10).unwrap().len(), 1);
+        assert_eq!(db.claim_ingest_job("t3").unwrap().unwrap().id, second);
+        assert_eq!(db.claim_ingest_job("t4").unwrap(), None);
+    }
+
+    #[test]
+    fn restarting_abandons_the_jobs_whose_bytes_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+        let queued = db.insert_ingest_job("paper", "t").unwrap();
+        let running = db.insert_ingest_job("paper", "t").unwrap();
+        db.claim_ingest_job("t1").unwrap().unwrap();
+
+        assert_eq!(db.abandon_open_ingest_jobs("t2", "gone").unwrap(), 2);
+
+        for id in [queued, running] {
+            let job = db.ingest_job(id).unwrap().unwrap();
+            assert_eq!(job.status, "abandoned");
+            assert_eq!(job.message, "gone");
+            assert_eq!(job.finished_at, "t2");
+        }
+        // Abandoning twice changes nothing, so a restart is idempotent.
+        assert_eq!(db.abandon_open_ingest_jobs("t3", "gone").unwrap(), 0);
     }
 }

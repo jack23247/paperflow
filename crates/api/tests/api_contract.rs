@@ -70,6 +70,17 @@ fn setup_with(
     (temp, api)
 }
 
+/// Run the uploads a browser form queued.
+///
+/// Production hands them to a background worker; a contract test builds the
+/// app without one, and a paper is only recorded as stored once its job has
+/// actually run. Draining here leaves the library in the state it was in when
+/// the upload still ran inside the request, which is what these assertions are
+/// about — the queueing itself is covered separately.
+fn drain(api: &Api) -> usize {
+    paperflow_api::ingest_jobs::drain_pending(&api.pipeline, &api.db, &api.queue)
+}
+
 async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let response = tower::ServiceExt::oneshot(app.clone(), request)
         .await
@@ -323,6 +334,9 @@ async fn duplicate_bytes_409_is_html_for_a_browser_form() {
     let (status, _headers, _body) = send(&api.router, request).await;
     // The success path is unchanged: a browser form post still redirects.
     assert_eq!(status, StatusCode::SEE_OTHER);
+    // ...but it now queues rather than publishing inline, and the digest that
+    // makes the second upload a duplicate is only recorded once the job runs.
+    drain(&api);
 
     let mut request = upload_request(&pdf, "again.pdf");
     request
@@ -337,6 +351,204 @@ async fn duplicate_bytes_409_is_html_for_a_browser_form() {
     let body = String::from_utf8(body.to_vec()).unwrap();
     assert!(body.contains("Already in the library"));
     assert!(body.contains("/manage.html"));
+}
+
+#[tokio::test]
+async fn a_browser_upload_answers_at_once_and_reports_on_a_job_page() {
+    // The reported problem: with the AI passes on, publishing takes minutes and
+    // the browser had nothing to show while it did. The form now answers
+    // straight away and points at a page that says what is happening.
+    let (_temp, api) = setup(None);
+    let lines = ["Queued Paper", "A. Singh", "2017", "Some body text."];
+    let pdf = build_pdf(&lines, None, None);
+
+    let mut request = upload_request(&pdf, "paper.pdf");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("the redirect names the job page")
+        .to_string();
+    // Absolute, because the reader is a different origin from the API.
+    let path = location
+        .split_once("/api/ingest/jobs/")
+        .expect("the redirect points at a job")
+        .1;
+
+    // Before the job runs the page says so, and asks to be reloaded: that
+    // reload is the whole of the polling, with no JavaScript involved.
+    let (status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{path}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Waiting to start"), "{page}");
+    assert!(page.contains("http-equiv=\"refresh\""), "{page}");
+    assert!(!page.contains("<script"), "{page}");
+    // The paper is not published yet: the work is still queued.
+    assert!(api.db.list_papers().unwrap().is_empty());
+
+    // Once it runs, the same page reports the outcome and stops refreshing.
+    assert_eq!(drain(&api), 1);
+    let (_status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{path}")),
+    )
+    .await;
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Published"), "{page}");
+    assert!(
+        !page.contains("http-equiv=\"refresh\""),
+        "a finished page must stop asking to be reloaded"
+    );
+    assert_eq!(api.db.list_papers().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_browser_replacement_is_queued_like_an_upload() {
+    // The reported problem: replacing a stored paper ran the whole pipeline
+    // inside the request, so the browser waited minutes and then landed on
+    // Manage with no word about what had happened. A replacement is the same
+    // wait as an upload, so it takes the same path.
+    let (_temp, api) = setup(None);
+    let pdf = build_pdf(
+        &["Replaced Paper", "A. Singh", "2017", "Some body text."],
+        None,
+        None,
+    );
+
+    let mut upload = upload_request(&pdf, "paper.pdf");
+    upload
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, _body) = send(&api.router, upload).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(drain(&api), 1);
+    assert_eq!(api.db.list_papers().unwrap().len(), 1);
+
+    // The same bytes again are answered inline as a duplicate, offering to
+    // replace: the digest is known before any work starts.
+    let mut again = upload_request(&pdf, "paper.pdf");
+    again
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, again).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let offered = String::from_utf8(body.to_vec()).unwrap();
+    let action = offered
+        .split_once("<form method=\"post\" action=\"")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .map(str::to_string)
+        .expect("the duplicate page offers a replacement");
+    let key = offered
+        .split_once("name=\"key\" value=\"")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .map(str::to_string)
+        .expect("the offer carries the stashed upload");
+
+    // Choosing Replace answers at once and points at a job page.
+    let (status, headers, _body) = send(
+        &api.router,
+        form_request_with_html(&action, &[("key", key.as_str())]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("the redirect names the job page")
+        .to_string();
+    let path = location
+        .split_once("/api/ingest/jobs/")
+        .expect("the redirect points at a job")
+        .1
+        .to_string();
+
+    let (_status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{path}")),
+    )
+    .await;
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Waiting to start"), "{page}");
+    assert!(page.contains("http-equiv=\"refresh\""), "{page}");
+
+    // And once it runs the replacement is in place, on that same page.
+    assert_eq!(drain(&api), 1);
+    let (_status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{path}")),
+    )
+    .await;
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Published"), "{page}");
+    assert_eq!(api.db.list_papers().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_upload_that_is_a_duplicate_is_said_on_its_own_page() {
+    // A byte-identical re-upload is answered inline (see the tests above), but a
+    // different PDF carrying the same DOI is only found once the pipeline runs,
+    // so the job page has to carry that outcome.
+    let (_temp, api) = setup(None);
+    let first = build_pdf(
+        &SAMPLE_LINES,
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    let (status, _headers, body) = upload(&api.router, &first, "first.pdf").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    // A different PDF with the same DOI: the digest differs, so this is queued.
+    let second = build_pdf(
+        &[
+            "Attention Is All You Need",
+            "A. Singh, B. Lee",
+            "2017",
+            "DOI: 10.1234/abc.def.2017.001",
+            "Proceedings of the 5th Cool Conference",
+            "An extra body line.",
+        ],
+        Some("Attention Is All You Need"),
+        Some("A. Singh, B. Lee"),
+    );
+    assert_ne!(second, first, "the fixture must differ in bytes");
+    let mut request = upload_request(&second, "second.pdf");
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, headers, _body) = send(&api.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let path = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("the redirect names the job page")
+        .split_once("/api/ingest/jobs/")
+        .expect("the redirect points at a job")
+        .1
+        .to_string();
+
+    drain(&api);
+    let (_status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{path}")),
+    )
+    .await;
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Not published"), "{page}");
+    assert!(
+        page.contains(&slug),
+        "the page must name what is already there"
+    );
+    // Only the one paper: the duplicate was not published a second time.
+    assert_eq!(api.db.list_papers().unwrap().len(), 1);
 }
 
 /// The value of a hidden input, so a test can play the part of the browser

@@ -69,11 +69,15 @@ use axum::routing::{get, post};
 use axum::Router;
 use paperflow_core::config::Settings;
 use paperflow_core::db::Database;
-use paperflow_core::models::{AiPass, BuildRecord, DocumentRecord, PaperRecord, WebRecord};
+use paperflow_core::models::{
+    AiPass, BuildRecord, DigestKind, DocumentRecord, IngestJob, PaperRecord, WebRecord,
+};
+use paperflow_core::timeutil::utc_now_iso;
 use serde::Serialize;
 
 use crate::ai::AiPanel;
 use crate::converter::ConverterClient;
+use crate::ingest_jobs::{IngestQueue, KIND_PAPER};
 use crate::orchestrator::{digest_hex, DocumentError, Pipeline, PipelineError, WebFetcher};
 use crate::site_coord::{BookCoordinator, BuildError};
 use crate::stash::UploadStash;
@@ -261,6 +265,103 @@ fn manage_redirect(settings: &Settings) -> Response {
             axum::http::header::LOCATION,
             format!("{}/manage.html", settings.reader_url),
         )],
+    )
+        .into_response()
+}
+
+/// 303 to the page that reports on a queued ingestion.
+///
+/// Absolute for the same reason as [`manage_redirect`], and a redirect rather
+/// than the page itself because the upload was a POST: answering it with the
+/// page directly would make a refresh re-send the file.
+fn ingest_job_redirect(settings: &Settings, id: i64) -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [(
+            axum::http::header::LOCATION,
+            format!("{}/api/ingest/jobs/{id}", settings.reader_url),
+        )],
+    )
+        .into_response()
+}
+
+/// The page a queued ingestion reports its progress on.
+///
+/// It carries a `<meta http-equiv="refresh">` while the job is still open,
+/// which is how a zero-JavaScript page polls: the constraint that every page
+/// works without JavaScript rules out the usual spinner, and a status page that
+/// reloads itself needs no scripting at all. Once the job is terminal the tag
+/// is dropped, so a finished page stops asking to be reloaded.
+fn render_ingest_job(settings: &Settings, job: &IngestJob) -> Response {
+    let manage = format!("{}/manage.html", settings.reader_url);
+    let open = !matches!(job.status.as_str(), "done" | "failed" | "abandoned");
+    let (heading, body) = match job.status.as_str() {
+        "done" => (
+            "Published".to_string(),
+            format!(
+                "<p>Your paper is in the library.</p>\n\
+                 <p><a href=\"{}/papers/{}.html\">Read it</a></p>",
+                settings.reader_url,
+                crate::sitegen::html_escape(&job.result_slug)
+            ),
+        ),
+        "queued" => (
+            "Waiting to start".to_string(),
+            "<p>Your paper is queued behind any ingestion already running.</p>\n\
+             <p>With the AI features on, publishing takes several minutes. This \
+             page refreshes itself; you can also leave it and come back.</p>"
+                .to_string(),
+        ),
+        "running" => (
+            "Processing".to_string(),
+            "<p>Your paper is being extracted, summarised and published.</p>\n\
+             <p>With the AI features on this takes several minutes. This page \
+             refreshes itself; you can also leave it and come back.</p>"
+                .to_string(),
+        ),
+        _ => {
+            let mut body = format!("<p>{}</p>", crate::sitegen::html_escape(&job.message));
+            // A duplicate fails with the slug of the item already stored, which
+            // is the one part of the inline 409 worth keeping now that the check
+            // happens on the background rather than in the request.
+            if !job.result_slug.is_empty() {
+                body.push_str(&format!(
+                    "\n<p>It is already published as \
+                     <a href=\"{}{}\">that item</a>.</p>",
+                    settings.reader_url,
+                    crate::sitegen::html_escape(&format!("/papers/{}.html", job.result_slug))
+                ));
+            }
+            ("Not published".to_string(), body)
+        }
+    };
+    let refresh = if open {
+        "\n<meta http-equiv=\"refresh\" content=\"10\">"
+    } else {
+        ""
+    };
+    let html = format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n\
+         <title>{heading} — {}</title>{refresh}\n\
+         <link rel=\"stylesheet\" href=\"{}/theme/{}\">\n\
+         </head>\n<body>\n<header id=\"menu-bar\">\n  <span class=\"page-label\">\
+           <a class=\"contents-link\" href=\"{manage}\">Manage</a> · {heading}\
+         </span>\n</header>\n<main id=\"content\">\n<article>\n<h1>{heading}</h1>\n\
+         {body}\n<p><a href=\"{manage}\">Back to Manage</a></p>\n</article>\n</main>\n\
+         </body>\n</html>\n",
+        crate::sitegen::html_escape(&settings.site_title),
+        settings.reader_url,
+        crate::sitegen::STYLE_NAME,
+    );
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/html; charset=utf-8".to_string(),
+        )],
+        html,
     )
         .into_response()
 }
@@ -763,6 +864,8 @@ struct AppState {
     db: Arc<Database>,
     pipeline: Arc<Pipeline>,
     stash: Arc<UploadStash>,
+    /// The uploads waiting for the background worker.
+    queue: Arc<IngestQueue>,
 }
 
 /// The built application: router plus the handles the startup sequence and
@@ -771,6 +874,8 @@ pub struct Api {
     pub router: Router,
     pub pipeline: Arc<Pipeline>,
     pub db: Arc<Database>,
+    /// The uploads waiting for the background worker.
+    pub queue: Arc<IngestQueue>,
     pub settings: Settings,
 }
 
@@ -809,6 +914,9 @@ pub fn create_app(
             converter,
         )?),
     };
+    let queue = Arc::new(IngestQueue::new(
+        settings.max_upload_mb.saturating_mul(1024 * 1024) as usize,
+    ));
     let state = AppState {
         settings: settings.clone(),
         db: Arc::clone(&db),
@@ -816,6 +924,7 @@ pub fn create_app(
         stash: Arc::new(UploadStash::new(
             settings.max_upload_mb.saturating_mul(1024 * 1024) as usize,
         )),
+        queue: Arc::clone(&queue),
     };
 
     // No body limit anywhere: every endpoint reads the whole body first and
@@ -844,6 +953,7 @@ pub fn create_app(
         .route("/health", get(health))
         .route("/api/system/status", get(system_status))
         .route("/api/system/ai", get(get_ai).post(post_ai))
+        .route("/api/ingest/jobs/{id}", get(ingest_job_status))
         .layer(DefaultBodyLimit::disable())
         .with_state(state);
 
@@ -851,6 +961,7 @@ pub fn create_app(
         router,
         pipeline,
         db,
+        queue,
         settings,
     })
 }
@@ -897,6 +1008,32 @@ async fn get_paper(State(state): State<AppState>, Path(slug): Path<String>) -> R
     }
 }
 
+/// ``GET /api/ingest/jobs/{id}`` — the page a queued upload reports on.
+///
+/// The upload's 303 sends the browser here, and the page reloads itself until
+/// the job reaches a terminal status. That reload is the whole of the polling:
+/// it needs no JavaScript, which the zero-JS constraint otherwise rules out.
+async fn ingest_job_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.db.ingest_job(id) {
+        Ok(Some(job)) => render_ingest_job(&state.settings, &job),
+        Ok(None) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::NOT_FOUND,
+            "no such ingestion job",
+            None,
+        ),
+        Err(exc) => {
+            tracing::error!("could not read ingest job {id}: {exc}");
+            request_internal_error(&headers, &state.settings)
+        }
+    }
+}
+
 async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -935,6 +1072,53 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
             "the upload is not a PDF file",
             None,
         );
+    }
+
+    // A browser cannot wait this out: with the AI passes on, publishing takes
+    // minutes, and the reader stops waiting well before that. The form is
+    // therefore answered at once and the work handed to the background worker,
+    // which reports on a page the browser can leave and return to. Programmatic
+    // clients keep the inline answer, duplicate cases included, because they
+    // want the typed outcome and the bot branches on it.
+    if wants_html(&headers) {
+        // A re-upload of bytes already stored is the one failure worth keeping
+        // inline: the digest is known before any work starts, so the duplicate
+        // page with its replace offer can still be answered here rather than
+        // after a wait the user has already been told to leave.
+        if let Ok(Some(slug)) = state.db.find_digest(DigestKind::Paper, &digest_hex(&data)) {
+            let detail = format!("an identical PDF is already stored as {slug}");
+            let reader_url = format!("/papers/{slug}.html");
+            let replace = offer_replace(
+                &state.stash,
+                &data,
+                &slug,
+                None,
+                &format!("/api/papers/{slug}/replace"),
+            );
+            return html_error(
+                &state.settings,
+                StatusCode::CONFLICT,
+                &detail,
+                Some(&reader_url),
+                replace.as_ref(),
+            );
+        }
+        return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
+            Ok(id) => match state.queue.store(id, data.to_vec()) {
+                Ok(()) => ingest_job_redirect(&state.settings, id),
+                Err(_) => request_error(
+                    &headers,
+                    &state.settings,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "uploads are already queued; try again once one has finished",
+                    None,
+                ),
+            },
+            Err(exc) => {
+                tracing::error!("could not queue the upload: {exc}");
+                request_internal_error(&headers, &state.settings)
+            }
+        };
     }
 
     let pipeline = state.pipeline;
@@ -1180,6 +1364,33 @@ async fn form_replace_paper(
             None,
         );
     };
+    // A replacement runs the whole pipeline over the new bytes, which with the
+    // AI passes on takes minutes: the same wait the upload form was made
+    // asynchronous to avoid, and the user who clicked *Replace* is no less
+    // willing to wait for an answer than the one who filled in the form. So the
+    // browser is answered at once and pointed at the job page, exactly as an
+    // upload is. Programmatic clients keep the inline answer.
+    if wants_html(&headers) {
+        return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
+            Ok(id) => match state.queue.store_replacing(id, stashed.bytes, slug) {
+                Ok(()) => ingest_job_redirect(&state.settings, id),
+                // The stashed bytes went with the request, so a full queue costs
+                // the user a re-upload rather than the stored item: nothing has
+                // been deleted yet, and the duplicate page is waiting for them.
+                Err(_) => request_error(
+                    &headers,
+                    &state.settings,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "uploads are already queued; try again once one has finished",
+                    None,
+                ),
+            },
+            Err(exc) => {
+                tracing::error!("could not queue the replacement: {exc}");
+                request_internal_error(&headers, &state.settings)
+            }
+        };
+    }
     let pipeline = state.pipeline;
     let outcome =
         tokio::task::spawn_blocking(move || pipeline.replace_paper(&stashed.bytes, &slug)).await;

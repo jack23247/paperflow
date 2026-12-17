@@ -5,6 +5,7 @@ pub mod ai;
 pub mod api;
 pub mod converter;
 pub mod documents;
+pub mod ingest_jobs;
 pub mod llm;
 pub mod md_clean;
 pub mod meta_repair;

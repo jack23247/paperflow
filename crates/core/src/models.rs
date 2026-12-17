@@ -89,6 +89,13 @@ impl AiPass {
         }
     }
 
+    /// Whether the pass calls the model. Only these make publishing slow; the
+    /// management page's warning names them alone, so a switch that merely
+    /// changes what is published is not blamed for a delay it cannot cause.
+    pub fn calls_model(self) -> bool {
+        !matches!(self, Self::CleanupSummary)
+    }
+
     /// The pass named by `key`, for form and JSON input.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|pass| pass.as_str() == key)
@@ -118,6 +125,28 @@ pub struct BuildRecord {
     pub status: String,
     pub started_at: String,
     pub finished_at: String,
+    pub message: String,
+}
+
+/// An ingestion handed to the background worker instead of running inside the
+/// request that started it.
+///
+/// A paper with the AI passes on takes minutes, which is far too long for a
+/// browser to wait on one response. The form answers immediately and the
+/// browser watches the outcome from a page it may leave and come back to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IngestJob {
+    pub id: i64,
+    /// `paper` | `document` | `web`.
+    pub kind: String,
+    /// `queued` | `running` | `done` | `failed` | `abandoned`.
+    pub status: String,
+    pub created_at: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// The slug the ingestion published, once the job is `done`.
+    pub result_slug: String,
+    /// Why it failed or was abandoned; empty while it is still open.
     pub message: String,
 }
 

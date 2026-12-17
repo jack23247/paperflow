@@ -60,7 +60,7 @@ a paper in Greek stays in Greek.
 - Extract Markdown and metadata (title, authors, year, venue and DOI) from the PDF without external lookups.
 - Optionally generate a comprehensive LLM summary covering key takeaways, abstract, background and conclusions. Prepend it under **Generated Summary**; publish the extracted content even if summarization fails.
 - Store metadata in SQLite and reference `src/papers/<slug>.md`, with a metadata table at the beginning of the page. Do not retain the original PDF.
-- Reject a re-upload of bytes that are already stored, and reject a duplicate DOI, both with HTTP 409 and a visible error in the management UI. The byte check is the digest of the uploaded PDF, so it also covers papers whose metadata carries no DOI. Papers that differ in content but carry no DOI may still receive suffixed slugs (`-2`, `-3`, …).
+- Reject a re-upload of bytes that are already stored, and reject a duplicate DOI, both with HTTP 409 and a visible error in the management UI. The byte check is the digest of the uploaded PDF, so it also covers papers whose metadata carries no DOI. Papers that differ in content but carry no DOI may still receive suffixed slugs (`-2`, `-3`, …). A browser upload is queued rather than answered inline, so a duplicate DOI — which is only known once the pipeline runs — is reported on the upload's status page instead; byte-identical re-uploads are still rejected inline, because their digest is known before any work starts.
 
 #### Pipeline B: Web articles
 
@@ -80,12 +80,24 @@ a paper in Greek stays in Greek.
 
 Provide a REST API and a zero-JS management page (`manage.html`) for uploading
 papers and documents, ingesting URLs, and managing stored content. The book
-itself serves as the library inspector. Forms wait for processing and the site
-rebuild to complete, then receive HTTP 303 redirects to the management page.
-A failed submission instead receives a small themed HTML error page carrying
-the reason and a link back to the management page (and, for a duplicate, to the
-item that is already stored). There is no separate administrative application
-or client-side progress bar.
+itself serves as the library inspector. A submission that runs to completion
+inside its own request receives an HTTP 303 redirect to the management page when
+it succeeds. A browser uploading a paper is the exception: with the AI passes on,
+publishing takes minutes, longer than the reader will wait, so the upload is
+queued and answered at once with a 303 to a status page saying what is
+happening. That page reloads itself until the job finishes, which needs no
+JavaScript, and the management page names the switched-on passes that call the
+model beside the form so the wait is expected rather than surprising. A failed submission
+instead receives a small themed HTML error page carrying the reason and a link
+back to the management page (and, for a duplicate, to the item that is already
+stored). There is no separate administrative application or client-side progress
+bar.
+
+A queued upload's bytes are held in memory and are not durable: a restart marks
+anything still open as abandoned rather than leaving its status page refreshing
+for an answer that can never come. Re-uploading bytes that are already stored is
+still answered inline, before the upload is queued, because the digest is known
+without doing any work.
 
 A duplicate can be overwritten from that page. A browser will not repopulate a
 file input, so the rejected upload's bytes are held in memory for half an hour
@@ -94,7 +106,13 @@ under a cap of one upload's worth, and the page posts a key back to
 needs no stash. A replacement removes the stored item and ingests the new copy
 through the normal pipeline, so it may land on a different address, and a
 replacement whose ingestion fails says so rather than looking like an ordinary
-rejection. Pressing the button twice is refused: a key works once.
+rejection. A browser replacing a **paper** takes the same queued path as an
+upload, for the same reason: a replacement runs the whole pipeline over new
+bytes, and the person who pressed *Replace* is no less willing to wait for an
+answer than the one who filled in the form. Documents and articles still run
+inside their own request.
+
+Pressing the button twice is refused: a key works once.
 
 ### 4. Technical constraints
 

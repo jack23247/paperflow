@@ -312,6 +312,9 @@ impl SiteGenerator {
             "<h2>Upload a PDF paper</h2>".to_string(),
             "<form method=\"post\" enctype=\"multipart/form-data\" action=\"/api/papers/upload\">\n  <input type=\"file\" name=\"file\" accept=\".pdf,application/pdf\" required>\n  <input type=\"submit\" value=\"Upload\">\n</form>".to_string(),
         ];
+        if let Some(warning) = self.render_upload_warning() {
+            paper.push(warning);
+        }
         if let Some(sub) = self.render_ai_section() {
             paper.push(sub);
         }
@@ -385,6 +388,41 @@ impl SiteGenerator {
                     in a little while: if the item is listed, it was published.</p>\n\
                     <p><a href=\"manage.html\">Back to Manage</a></p>";
         self.render_page("Request did not finish", body, site_title, "", false)
+    }
+
+    /// The warning beside the upload form, or `None` when nothing makes the
+    /// ingestion slow.
+    ///
+    /// It names the switched-on passes that call the model rather than
+    /// gesturing at "the AI features": three LLM calls is what turns a few
+    /// seconds into several minutes, and the operator deserves to know which
+    /// of their own switches are responsible before pressing the button. A
+    /// pass that makes no model call (the summary of changes merely compares
+    /// two texts) is left out, so it is never blamed for a delay it cannot
+    /// cause. Nothing is said when no such pass is on, because then the
+    /// upload is no slower than it ever was, and a warning that is always
+    /// there is a warning that is ignored.
+    fn render_upload_warning(&self) -> Option<String> {
+        let panel = self.ai.as_ref()?;
+        if !panel.configured || !panel.reachable {
+            return None;
+        }
+        let names: Vec<&str> = panel
+            .passes
+            .iter()
+            .filter(|state| state.enabled && state.pass.calls_model())
+            .map(|state| state.pass.label())
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "<p><strong>Publishing this can take several minutes.</strong> \
+             {} {} switched on. You will get a status page you can leave and \
+             come back to while it runs.</p>",
+            enumerated_list(&names),
+            if names.len() == 1 { "is" } else { "are" },
+        ))
     }
 
     /// The AI subheading inside the paper-upload group, or `None` when there is
@@ -502,6 +540,25 @@ fn file_stem(target: &str) -> String {
     match name.rfind('.') {
         Some(idx) if idx > 0 => name[..idx].to_string(),
         _ => name.to_string(),
+    }
+}
+
+/// Join names for prose: `A`, `A and B`, `A, B and C`.
+///
+/// The upload warning names the passes that are switched on, and "Summarize
+/// papers, Clean up extracted Markdown and Repair weak metadata" reads better
+/// than a bare comma-separated run once there are three of them.
+fn enumerated_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [head, tail @ .., last] => {
+            if tail.is_empty() {
+                format!("{head} and {last}")
+            } else {
+                format!("{}, {} and {}", head, tail.join(", "), last)
+            }
+        }
     }
 }
 
@@ -642,6 +699,94 @@ mod tests {
             .render_manage(&[], "Test");
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn the_upload_warning_names_the_passes_that_are_on() {
+        let html = SiteGenerator::new()
+            .with_ai(ai_panel(true, true))
+            .render_manage(&[], "Test");
+        // The test panel switches all four on, but the warning names only the
+        // three that call the model: the summary of changes costs no call.
+        let at = html
+            .find("Publishing this can take several minutes.")
+            .expect("the warning");
+        let warning = &html[at..html[at..].find("</p>").unwrap() + at];
+        for label in [
+            "Summarize papers",
+            "Clean up extracted Markdown",
+            "Repair weak metadata",
+        ] {
+            assert!(warning.contains(label), "missing {label} in {warning}");
+        }
+        assert!(
+            !warning.contains("Show summary of changes"),
+            "a pass that calls no model must not be blamed for the delay: {warning}"
+        );
+    }
+
+    #[test]
+    fn the_upload_warning_is_silent_when_no_pass_can_run() {
+        // Every pass on, but the endpoint is not answering: nothing is slow.
+        let unreachable = SiteGenerator::new()
+            .with_ai(ai_panel(true, false))
+            .render_manage(&[], "Test");
+        assert!(!unreachable.contains("several minutes"), "{unreachable}");
+
+        // Configured and answering, but every pass switched off.
+        let mut panel = ai_panel(true, true);
+        for state in &mut panel.passes {
+            state.enabled = false;
+        }
+        let none_on = SiteGenerator::new()
+            .with_ai(panel)
+            .render_manage(&[], "Test");
+        assert!(!none_on.contains("several minutes"), "{none_on}");
+
+        // Only the summary switch on: it compares two texts and calls no
+        // model, so publishing is no slower than it ever was.
+        let mut only_summary = ai_panel(true, true);
+        for state in &mut only_summary.passes {
+            state.enabled = false;
+        }
+        only_summary
+            .passes
+            .iter_mut()
+            .find(|state| state.pass == AiPass::CleanupSummary)
+            .expect("the summary pass")
+            .enabled = true;
+        let only_summary = SiteGenerator::new()
+            .with_ai(only_summary)
+            .render_manage(&[], "Test");
+        assert!(!only_summary.contains("several minutes"), "{only_summary}");
+
+        // No AI at all.
+        let plain = SiteGenerator::new().render_manage(&[], "Test");
+        assert!(!plain.contains("several minutes"), "{plain}");
+    }
+
+    #[test]
+    fn the_upload_warning_sits_with_the_form_it_warns_about() {
+        let html = SiteGenerator::new()
+            .with_ai(ai_panel(true, true))
+            .render_manage(&[], "Test");
+        let at = |needle: &str| {
+            html.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let form = at("action=\"/api/papers/upload\"");
+        let warning = at("Publishing this can take several minutes.");
+        let switches = at("<h3>AI features</h3>");
+        assert!(form < warning, "the warning follows the form");
+        assert!(warning < switches, "and precedes the switches it explains");
+    }
+
+    #[test]
+    fn enumerated_list_reads_as_prose() {
+        assert_eq!(enumerated_list(&[]), "");
+        assert_eq!(enumerated_list(&["A"]), "A");
+        assert_eq!(enumerated_list(&["A", "B"]), "A and B");
+        assert_eq!(enumerated_list(&["A", "B", "C"]), "A, B and C");
     }
 
     #[test]
