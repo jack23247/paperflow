@@ -953,6 +953,7 @@ pub fn create_app(
         .route("/health", get(health))
         .route("/api/system/status", get(system_status))
         .route("/api/system/ai", get(get_ai).post(post_ai))
+        .route("/api/system/ai/recheck", post(post_ai_recheck))
         .route("/api/ingest/jobs/{id}", get(ingest_job_status))
         .layer(DefaultBodyLimit::disable())
         .with_state(state);
@@ -2153,6 +2154,42 @@ async fn post_ai(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         pipeline.ai().invalidate_probe();
         pipeline
             .rebuild_for_settings("AI settings changed")
+            .map_err(|exc| exc.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            if wants_html(&headers) {
+                return manage_redirect(&state.settings);
+            }
+            let panel = state.pipeline.ai().panel();
+            json(StatusCode::OK, ai_status_response(&panel))
+        }
+        Ok(Err(message)) => request_error(
+            &headers,
+            &state.settings,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &message,
+            None,
+        ),
+        Err(_) => request_internal_error(&headers, &state.settings),
+    }
+}
+
+/// ``POST /api/system/ai/recheck`` — measure the endpoint again and rebuild.
+///
+/// The management page is built rather than live: its AI section is drawn when
+/// the book is built, so it can go on reporting a model as unreachable long
+/// after the model answers again. This is the button that brings it back in
+/// line without touching any switch, and it exists for that reason rather than
+/// as a second way to save settings.
+async fn post_ai_recheck(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let pipeline = Arc::clone(&state.pipeline);
+    let result = tokio::task::spawn_blocking(move || {
+        // Drop any recorded answer so the rebuild measures rather than reuses.
+        pipeline.ai().invalidate_probe();
+        pipeline
+            .rebuild_for_settings("AI reachability re-checked")
             .map_err(|exc| exc.to_string())
     })
     .await;

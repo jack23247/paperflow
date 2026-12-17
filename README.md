@@ -224,8 +224,17 @@ The tickboxes only appear while the configured model is answering. Reachability
 is probed (`GET {OPENAI_BASE_URL}/models`, cached for a minute) rather than
 assumed, because every LLM failure is fail-soft: an endpoint that cannot be
 reached looks exactly like a paper that simply got no summary. When a model *is*
-configured but not answering, the section says so instead of offering switches
-that would silently do nothing.
+configured but not answering, the section says so in one line — *the configured
+model is not reachable* — instead of offering switches that would silently do
+nothing, and it does not name the endpoint: what a reader needs is that the model
+is not answering.
+
+The management page is built rather than live, so that line is a snapshot and can
+outlive the outage it describes. Beside it sits a **Re-check** button, which
+measures the endpoint again and rebuilds; it changes no switch. Note that
+`OPENAI_BASE_URL` reaches the page only through the backend container, so a stale
+value there reads as an unreachable model even when the endpoint answers from the
+host.
 
 A pass you have never toggled reports `(environment default)`, so a surprising
 tick can be traced back to `.env`. Choices are stored in the database and
@@ -379,6 +388,7 @@ a control surface for someone who may not talk to the bot.
 | GET | `/api/system/status` | Pipeline health, storage and build status |
 | GET | `/api/system/ai` | The LLM passes and whether the endpoint answers |
 | POST | `/api/system/ai` | Store the AI tickboxes and rebuild |
+| POST | `/api/system/ai/recheck` | Measure the endpoint again and rebuild; changes no switch |
 | GET | `/health` | Liveness probe (no database access) |
 
 ```bash

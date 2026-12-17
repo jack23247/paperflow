@@ -443,12 +443,12 @@ impl SiteGenerator {
         }
         let mut out = vec!["<h3>AI features</h3>".to_string()];
         if !panel.reachable {
-            out.push(format!(
-                "<p><strong>The configured model is not reachable.</strong> \
-                 Ingestion carries on and papers publish without an AI summary until \
-                 <code>{}</code> answers again.</p>",
-                html_escape(&panel.model)
-            ));
+            // One line, and no model name: what a reader needs is that the
+            // model is not answering, not which endpoint that was. The page is
+            // built rather than live, so this line can outlive the outage it
+            // describes; the re-check form is what brings it back in line.
+            out.push("<p><em>The configured model is not reachable.</em></p>".to_string());
+            out.push(Self::recheck_form());
             return Some(out.join("\n"));
         }
         out.push("<form method=\"post\" action=\"/api/system/ai\">".to_string());
@@ -474,6 +474,19 @@ impl SiteGenerator {
         out.push("<p><input type=\"submit\" value=\"Save AI settings\"></p>".to_string());
         out.push("</form>".to_string());
         Some(out.join("\n"))
+    }
+
+    /// The form behind the re-check button.
+    ///
+    /// It posts no settings: the endpoint it targets only measures the
+    /// configured endpoint again and rebuilds, which is what a reader wants
+    /// when the line above has gone stale. A form rather than a link because
+    /// measuring and rebuilding the book is not something to hang on a GET.
+    fn recheck_form() -> String {
+        "<form method=\"post\" action=\"/api/system/ai/recheck\">\n\
+         <input type=\"submit\" value=\"Re-check\">\n\
+         </form>"
+            .to_string()
     }
 
     fn copy_theme(&self, theme_dir: &Path, book_dir: &Path) -> Result<(), GenerationError> {
@@ -659,11 +672,22 @@ mod tests {
             .with_ai(ai_panel(true, false))
             .render_manage(&[], "Test");
         assert!(html.contains("<h3>AI features</h3>"));
-        assert!(html.contains("not reachable"));
-        assert!(html.contains("test-model"));
-        // No form, no tickboxes: there is nothing to switch.
-        assert!(!html.contains("/api/system/ai"));
+        // One line, italic, and nothing else: a reader needs to know the model
+        // is not answering, not which endpoint that was or what happens next.
+        assert!(
+            html.contains("<p><em>The configured model is not reachable.</em></p>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("test-model"),
+            "the model name is not needed: {html}"
+        );
+        // No switches: there is nothing to switch.
+        assert!(!html.contains("Save AI settings"));
         assert!(!html.contains("type=\"checkbox\""));
+        // But there is a way to measure again, because this page is built
+        // rather than live and the line above can outlive the outage.
+        assert!(html.contains("/api/system/ai/recheck"), "{html}");
     }
 
     #[test]
@@ -689,16 +713,19 @@ mod tests {
     }
 
     #[test]
-    fn manage_escapes_the_model_name() {
-        // The reachable panel no longer names the model; the unreachable one
-        // still does, and that is the escape that matters.
-        let mut panel = ai_panel(true, false);
-        panel.model = "<script>alert(1)</script>".to_string();
-        let html = SiteGenerator::new()
-            .with_ai(panel)
-            .render_manage(&[], "Test");
-        assert!(!html.contains("<script>"));
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    fn manage_never_renders_the_model_name() {
+        // The name is not needed on the page, so there is nothing to escape:
+        // neither the reachable nor the unreachable state renders it, whatever
+        // it contains. `GET /api/system/ai` still reports it, as JSON.
+        for reachable in [false, true] {
+            let mut panel = ai_panel(true, reachable);
+            panel.model = "<script>alert(1)</script>".to_string();
+            let html = SiteGenerator::new()
+                .with_ai(panel)
+                .render_manage(&[], "Test");
+            assert!(!html.contains("<script>"), "{html}");
+            assert!(!html.contains("alert(1)"), "{html}");
+        }
     }
 
     #[test]

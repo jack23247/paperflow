@@ -1924,6 +1924,32 @@ async fn ai_form_post_from_a_browser_redirects_back() {
 }
 
 #[tokio::test]
+async fn rechecking_ai_rebuilds_and_changes_no_settings() {
+    // The management page is built rather than live, so its reachability line
+    // can outlive the outage it describes. The re-check button measures again
+    // and rebuilds; it must not touch any switch on the way.
+    let (_temp, api) = setup(None);
+    api.db.set_ai_pass("summarization", true).unwrap();
+    api.db.set_ai_pass("md_cleanup", false).unwrap();
+
+    let (status, headers, _body) = send(
+        &api.router,
+        form_request_with_html("/api/system/ai/recheck", &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers[header::LOCATION],
+        format!("{}/manage.html", api.settings.reader_url)
+    );
+    assert_eq!(api.db.ai_pass_enabled("summarization").unwrap(), Some(true));
+    assert_eq!(api.db.ai_pass_enabled("md_cleanup").unwrap(), Some(false));
+    // The rebuild happened, so the page a browser lands on is current.
+    let build = api.db.recent_builds(1).unwrap().remove(0);
+    assert!(build.message.contains("re-checked"), "{build:?}");
+}
+
+#[tokio::test]
 async fn ai_json_post_updates_only_the_passes_it_names() {
     let (_temp, api) = setup(None);
     let request = Request::builder()
