@@ -1618,7 +1618,15 @@ async fn ai_status_lists_every_pass() {
         .iter()
         .map(|pass| pass.get("key").unwrap().as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["summarization", "md_cleanup", "meta_repair"]);
+    assert_eq!(
+        keys,
+        [
+            "summarization",
+            "md_cleanup",
+            "cleanup_summary",
+            "meta_repair"
+        ]
+    );
     for pass in passes {
         let label = pass.get("label").unwrap().as_str().unwrap();
         assert!(!label.is_empty(), "pass has no label");
@@ -1639,13 +1647,19 @@ async fn ai_form_post_stores_an_unticked_pass() {
             &[
                 ("summarization", "off"),
                 ("md_cleanup", "off"),
+                ("cleanup_summary", "off"),
                 ("meta_repair", "off"),
             ],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    for key in ["summarization", "md_cleanup", "meta_repair"] {
+    for key in [
+        "summarization",
+        "md_cleanup",
+        "cleanup_summary",
+        "meta_repair",
+    ] {
         assert_eq!(
             api.db.ai_pass_enabled(key).unwrap(),
             Some(false),
@@ -1667,6 +1681,7 @@ async fn ai_form_post_reads_the_last_value_for_a_key() {
                 ("summarization", "off"),
                 ("summarization", "on"),
                 ("md_cleanup", "off"),
+                ("cleanup_summary", "off"),
                 ("meta_repair", "off"),
             ],
         ),
@@ -1675,6 +1690,10 @@ async fn ai_form_post_reads_the_last_value_for_a_key() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(api.db.ai_pass_enabled("summarization").unwrap(), Some(true));
     assert_eq!(api.db.ai_pass_enabled("md_cleanup").unwrap(), Some(false));
+    assert_eq!(
+        api.db.ai_pass_enabled("cleanup_summary").unwrap(),
+        Some(false)
+    );
 }
 
 #[tokio::test]

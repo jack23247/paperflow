@@ -35,6 +35,8 @@ pub struct Settings {
     /// `None` => auto: enabled when a base URL is configured.
     pub enable_md_cleanup: Option<bool>,
     /// `None` => auto: enabled when a base URL is configured.
+    pub enable_cleanup_summary: Option<bool>,
+    /// `None` => auto: enabled when a base URL is configured.
     pub enable_meta_repair: Option<bool>,
 
     // --- Storage ------------------------------------------------------------------
@@ -73,6 +75,11 @@ impl Settings {
             .unwrap_or(!self.openai_base_url.is_empty())
     }
 
+    pub fn cleanup_summary_enabled(&self) -> bool {
+        self.enable_cleanup_summary
+            .unwrap_or(!self.openai_base_url.is_empty())
+    }
+
     pub fn meta_repair_enabled(&self) -> bool {
         self.enable_meta_repair
             .unwrap_or(!self.openai_base_url.is_empty())
@@ -100,6 +107,7 @@ impl Settings {
             openai_model: env_string("OPENAI_MODEL", ""),
             enable_summarization: env_option_bool("ENABLE_SUMMARIZATION")?,
             enable_md_cleanup: env_option_bool("ENABLE_MD_CLEANUP")?,
+            enable_cleanup_summary: env_option_bool("ENABLE_CLEANUP_SUMMARY")?,
             enable_meta_repair: env_option_bool("ENABLE_META_REPAIR")?,
             data_dir: env_path("DATA_DIR", &cwd.join("data")),
             static_dir: env_path("STATIC_DIR", &cwd.join("reader").join("static")),
@@ -208,6 +216,7 @@ mod tests {
         "OPENAI_MODEL",
         "ENABLE_SUMMARIZATION",
         "ENABLE_MD_CLEANUP",
+        "ENABLE_CLEANUP_SUMMARY",
         "ENABLE_META_REPAIR",
         "DATA_DIR",
         "STATIC_DIR",
@@ -242,6 +251,7 @@ mod tests {
         // Auto: no base URL configured => disabled.
         assert!(!s.summarization_enabled());
         assert!(!s.md_cleanup_enabled());
+        assert!(!s.cleanup_summary_enabled());
         assert!(!s.meta_repair_enabled());
     }
 
@@ -269,6 +279,7 @@ mod tests {
                 assert!(!s.summarization_enabled());
                 // ...and the other flags auto-enable with a base URL configured.
                 assert!(s.md_cleanup_enabled());
+                assert!(s.cleanup_summary_enabled());
                 assert!(s.meta_repair_enabled());
             },
         );

@@ -32,15 +32,19 @@ pub enum AiPass {
     Summarization,
     /// Pipeline A: ask the model to strip PDF page furniture from the body.
     MarkdownCleanup,
+    /// Pipeline A: publish the measured diff of what the cleanup pass changed.
+    /// Not a model call: it compares the two texts itself.
+    CleanupSummary,
     /// Pipeline A: fill metadata the extraction heuristics left weak.
     MetadataRepair,
 }
 
 impl AiPass {
     /// Every pass, in the order the management page lists them.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::Summarization,
         Self::MarkdownCleanup,
+        Self::CleanupSummary,
         Self::MetadataRepair,
     ];
 
@@ -49,6 +53,7 @@ impl AiPass {
         match self {
             Self::Summarization => "summarization",
             Self::MarkdownCleanup => "md_cleanup",
+            Self::CleanupSummary => "cleanup_summary",
             Self::MetadataRepair => "meta_repair",
         }
     }
@@ -58,6 +63,7 @@ impl AiPass {
         match self {
             Self::Summarization => "Summarize papers",
             Self::MarkdownCleanup => "Clean up extracted Markdown",
+            Self::CleanupSummary => "Show summary of changes",
             Self::MetadataRepair => "Repair weak metadata",
         }
     }
@@ -71,6 +77,10 @@ impl AiPass {
             Self::MarkdownCleanup => {
                 "Ask the model to remove page headers, footers and page numbers from the \
                  extracted text."
+            }
+            Self::CleanupSummary => {
+                "Publish a diff of what the cleanup pass changed, measured by comparing the \
+                 texts. Costs no model call."
             }
             Self::MetadataRepair => {
                 "Ask the model to fill in a title, authors, year, venue or DOI the PDF itself \

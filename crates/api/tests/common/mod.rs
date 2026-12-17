@@ -180,6 +180,7 @@ pub fn test_settings(workdir: &Workdir) -> Settings {
     settings.openai_model = String::new();
     settings.enable_summarization = Some(false);
     settings.enable_md_cleanup = Some(false);
+    settings.enable_cleanup_summary = Some(false);
     settings.enable_meta_repair = Some(false);
     settings
 }

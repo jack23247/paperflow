@@ -1981,6 +1981,7 @@ mod tests {
             openai_model: String::new(),
             enable_summarization: Some(false),
             enable_md_cleanup: Some(false),
+            enable_cleanup_summary: Some(false),
             enable_meta_repair: Some(false),
             data_dir: PathBuf::from("/tmp/paperflow-unit/data"),
             static_dir: PathBuf::from("/tmp/paperflow-unit/static"),

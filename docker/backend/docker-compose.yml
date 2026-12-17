@@ -44,6 +44,7 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-}
       ENABLE_SUMMARIZATION: ${ENABLE_SUMMARIZATION:-}
       ENABLE_MD_CLEANUP: ${ENABLE_MD_CLEANUP:-}
+      ENABLE_CLEANUP_SUMMARY: ${ENABLE_CLEANUP_SUMMARY:-}
       ENABLE_META_REPAIR: ${ENABLE_META_REPAIR:-}
       # Browser-reachable base URL (interpolated from the host .env like the
       # OPENAI_* vars above): READER_URL builds the absolute 303 redirect

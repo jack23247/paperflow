@@ -773,10 +773,11 @@ fn escape_angle_brackets(value: &str) -> String {
 /// Render the paper Markdown document (metadata table, optional summary and
 /// full text, plus the notice shown when a cleanup pass adjusted the text).
 ///
-/// `cleanup_summary` is [`crate::md_clean::cleanup_summary`], published at the
-/// very end of the page with [`crate::md_clean::cleanup_disclaimer`] pointing
-/// at it under the full text; pass `None` when the body was published exactly
-/// as extracted.
+/// `cleaned` says whether the cleanup pass adjusted the body, and drives the
+/// disclosure under the full text. `cleanup_summary` is
+/// [`crate::md_clean::cleanup_summary`], published at the very end of the page
+/// and linked from the disclosure; pass `None` when the summary of changes is
+/// switched off or there is nothing to report.
 ///
 /// Port of `build_paper_markdown`.
 pub fn build_paper_markdown(
@@ -784,10 +785,11 @@ pub fn build_paper_markdown(
     body_markdown: &str,
     summary: Option<&str>,
     uploaded_at: &str,
+    cleaned: bool,
     cleanup_summary: Option<&str>,
 ) -> String {
-    // A blank summary is treated as no summary at all, so neither the
-    // disclosure nor its link appears on a page with nothing to report.
+    // A blank summary is treated as no summary at all, so its link does not
+    // appear on a page with nothing to report.
     let cleanup_summary = cleanup_summary.filter(|summary| !summary.trim().is_empty());
     let mut lines = vec![
         format!("# {}", escape_angle_brackets(&meta.title)),
@@ -835,9 +837,12 @@ pub fn build_paper_markdown(
     lines.push("## Full Text".to_string());
     lines.push(String::new());
     // The disclosure a reader meets first. A paper runs to thousands of lines,
-    // so the measured counts sit at the very end and this points at them.
-    if cleanup_summary.is_some() {
-        lines.push(crate::md_clean::cleanup_disclaimer());
+    // so the measured summary sits at the very end and this points at it —
+    // unless the summary is switched off, and then it simply discloses.
+    if cleaned {
+        lines.push(crate::md_clean::cleanup_disclaimer(
+            cleanup_summary.is_some(),
+        ));
         lines.push(String::new());
     }
     let body = multi_nl_re()
@@ -850,7 +855,7 @@ pub fn build_paper_markdown(
         body
     });
     lines.push(String::new());
-    // The very end of the page, past the references: the counts are the tail a
+    // The very end of the page, past the references: the summary is the tail a
     // reader reaches last, and the disclaimer above links here.
     if let Some(summary) = cleanup_summary {
         lines.push(summary.trim().to_string());
@@ -971,6 +976,7 @@ mod tests {
             "Body text",
             Some("**Summary**"),
             "2024-05-05T00:00:00Z",
+            false,
             None,
         );
         assert!(md.starts_with("# A Paper\n\n| Field | Value |\n"));
@@ -994,6 +1000,7 @@ mod tests {
             "Extracted text with a\u{200b} zero\u{200b} width space",
             Some("A summary…"),
             "2024-05-05T00:00:00Z",
+            false,
             None,
         );
         // The title, the body and the summary all go through the same filter.
@@ -1020,10 +1027,11 @@ mod tests {
             "# Intro\n",
             None,
             "2024-05-05T00:00:00Z",
+            true,
             Some(&summary),
         );
         // The disclaimer sits under the heading and before the text; the
-        // measured counts sit at the very end, past it.
+        // measured summary sits at the very end, past it.
         let heading_at = md.find("## Full Text").expect("full text heading");
         let disclaimer_at = md.find("adjusted by an AI model").expect("disclaimer");
         let text_at = md.find("# Intro").expect("body");
@@ -1049,13 +1057,27 @@ mod tests {
             title: "T".to_string(),
             ..Default::default()
         };
-        let md = build_paper_markdown(&meta, "Body", None, "2024-05-05T00:00:00Z", None);
+        let md = build_paper_markdown(&meta, "Body", None, "2024-05-05T00:00:00Z", false, None);
         assert!(!md.contains("adjusted by an AI model"), "{md}");
         assert!(!md.contains("Summary of changes"), "{md}");
-        // An empty or blank summary is treated as no summary.
-        for blank in [Some(""), Some("   \n ")] {
-            let md = build_paper_markdown(&meta, "Body", None, "2024-05-05T00:00:00Z", blank);
-            assert!(!md.contains("adjusted by an AI model"), "{md}");
+    }
+
+    #[test]
+    fn build_paper_markdown_discloses_without_a_link_when_the_summary_is_off() {
+        // The body was cleaned but the summary of changes is switched off:
+        // the page still discloses the adjustment, and an empty or blank
+        // summary is no summary at all, so the link to it does not appear.
+        let meta = PaperMetadata {
+            title: "T".to_string(),
+            ..Default::default()
+        };
+        for blank in [None, Some(""), Some("   \n ")] {
+            let md = build_paper_markdown(&meta, "Body", None, "2024-05-05T00:00:00Z", true, blank);
+            assert!(md.contains("adjusted by an AI model"), "{md}");
+            assert!(
+                !md.contains(&format!("](#{})", crate::md_clean::NOTICE_ID)),
+                "{md}"
+            );
             assert!(!md.contains("Summary of changes"), "{md}");
         }
     }
@@ -1066,7 +1088,7 @@ mod tests {
             title: "T".to_string(),
             ..Default::default()
         };
-        let md = build_paper_markdown(&meta, "", None, "2024-05-05T00:00:00Z", None);
+        let md = build_paper_markdown(&meta, "", None, "2024-05-05T00:00:00Z", false, None);
         assert!(md.contains("_(No extractable text found in this PDF.)_"));
         assert!(!md.contains("Generated Summary"));
         assert!(md.contains("| Authors | Unknown |"));

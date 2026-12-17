@@ -196,8 +196,9 @@ the JSON `detail` body unchanged.
 ### AI features
 
 When `OPENAI_BASE_URL` is set, the management page gains an **AI features**
-section with a tickbox per pass: summarization, Markdown cleanup and metadata
-repair. Saving rebuilds the site, so the page shows the state that was stored,
+section with a tickbox per pass: summarization, Markdown cleanup, the summary
+of changes and metadata repair. Saving rebuilds the site, so the page shows the
+state that was stored,
 and a switch applies from the next ingestion — pages already published keep what
 they were built with.
 
@@ -223,7 +224,10 @@ carries the refreshed panel, so a client can redraw itself without a second read
 
 When the Markdown cleanup pass changes an extracted paper body, the published
 page discloses it in two places, because a paper runs to thousands of lines and
-neither half belongs in the middle of it.
+neither half belongs in the middle of it. The second half — the measured summary
+— has a tickbox of its own (**Show summary of changes**, auto-enabled with the
+endpoint and free of model calls); switching it off hides the summary and the
+link to it, but never the disclosure that the text was adjusted.
 
 Under **Full Text**, where a reader meets it first, is the disclaimer, ending
 with a link to the summary:
@@ -235,22 +239,73 @@ duplicated lines, and never to rewrite, reorder, summarize or invent content. [S
 of changes at the end.](#model-changes)
 ```
 
-At the very end of the page, past the references, are the measured counts:
+At the very end of the page, past the references, are the measured counts and a
+diff of the changed lines:
 
-```markdown
+````markdown
 <h3 id="model-changes">Summary of changes</h3>
-
-Measured by comparing the cleaned text with the extracted one, not reported by the model.
 
 - 87 lines removed
 - 28 lines added
-```
+
+<div class="diff">
+<div class="diff-hunk">
+<h4>Hunk 1</h4>
+<h5>Removed</h5>
+<div class="diff-line"><span class="diff-no">7</span> - Journal of Testing <span class="diff-repeat">also lines 19, 31</span></div>
+<div class="diff-line"><span class="diff-no">8</span> - 7</div>
+<h6>Added</h6>
+<div class="diff-line"><span class="diff-no">7</span> + ```</div>
+</div>
+</div>
+````
+
+The diff is emitted as HTML rather than Markdown: a fenced block would need a
+fence longer than any line it lists, and a table would split the two sides into
+columns. Each hunk is headed by number, then split by direction, the removed
+lines under a Removed heading and the added under Added. The block carries no
+blank lines of its own, which is what lets the renderer pass it through as one
+piece of HTML.
 
 The counts are measured by comparing the cleaned body with the extracted one, not
 asked of the model: the cleanup prompt requires the reply to be *only* the cleaned
 Markdown, so it cannot also report what it did, and a comparison cannot be talked
 into understating. A line added, repairing an unclosed code fence say, is reported
-just as openly as a line removed.
+just as openly as a line removed. The diff itself comes from the [`similar`] crate,
+run over the two bodies line by line.
+
+[`similar`]: https://github.com/mitsuhiko/similar
+
+Three things shape the diff.
+
+**Line numbers** are the ones the lines really had: a removed line is numbered as
+it stood in the extracted text, an added line as it stands in the cleaned one.
+Blank lines are dropped before the comparison, so whitespace churn is not
+reported as a change, and each number is mapped back to the line it really
+carried.
+
+**Unchanged lines are left out.** The notice shows only what moved; the text
+around a change is what the page itself is for. Changes that sit close together
+still fall into one hunk, so related edits read as a group, and the unchanged
+lines between them only decide where one hunk ends, never what is listed.
+
+**A line that recurred is said once, with every number it went from.** A running
+header repeated down three hundred pages is one line of furniture, and printing
+it three hundred times would bury the changes that are not furniture. Nothing is
+dropped — the count above still totals every occurrence, and the `also lines`
+note lists the rest — but the notice stays readable on an e-ink display, where
+every line costs a page turn. The original PDF is not retained, so this diff is
+the only record of what was removed; there is no cap on it, and none is needed
+once repetition is folded.
+
+A line's direction is carried by the `-` and `+` markers in the markup as text,
+so an engine that never applies the stylesheet still shows which way round a
+line went, and by the Removed and Added headings around each group. There is no
+ground, stroke or weight on the line itself: the shading and the strike and
+underline were removed so the notice reads as plain text rather than as a
+shaded diff. Line text is escaped on the way in, because the renderer runs with
+raw HTML enabled and an unescaped angle bracket would be read as a tag and the
+line would vanish from the page.
 
 The summary heading is raw HTML because the anchor has to reach the page: comrak
 derives no ids from headings, and the site generator renders with raw HTML
@@ -328,6 +383,7 @@ See `.env.example` for the full annotated list.
 | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Optional OpenAI-compatible endpoint, key and model. Must be reachable **from the backend container**, not just from the host |
 | `ENABLE_SUMMARIZATION` | empty (auto) | `true`/`false`; auto enables when `OPENAI_BASE_URL` is set. Initial value only — the management page can override it |
 | `ENABLE_MD_CLEANUP` | empty (auto) | `true`/`false`; strips PDF page furniture from the extracted Markdown. Initial value only |
+| `ENABLE_CLEANUP_SUMMARY` | empty (auto) | `true`/`false`; publishes the measured diff of what the cleanup pass changed. Initial value only |
 | `ENABLE_META_REPAIR` | empty (auto) | `true`/`false`; asks the model to fill weak metadata. Initial value only |
 | `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Host ports; the backend binds to `127.0.0.1` only, the reader is the only published port |
 | `MAX_UPLOAD_MB` | `50` | Paper and document upload limit |

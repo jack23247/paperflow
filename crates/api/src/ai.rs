@@ -229,6 +229,7 @@ impl AiState {
         match pass {
             AiPass::Summarization => self.settings.summarization_enabled(),
             AiPass::MarkdownCleanup => self.settings.md_cleanup_enabled(),
+            AiPass::CleanupSummary => self.settings.cleanup_summary_enabled(),
             AiPass::MetadataRepair => self.settings.meta_repair_enabled(),
         }
     }
@@ -314,6 +315,7 @@ mod tests {
         // and these tests are about the stored-preference precedence.
         settings.enable_summarization = None;
         settings.enable_md_cleanup = None;
+        settings.enable_cleanup_summary = None;
         settings.enable_meta_repair = None;
         settings
     }
@@ -378,6 +380,7 @@ mod tests {
         // Auto-enabled: an endpoint is configured and no flag was set.
         assert!(state.enabled(AiPass::Summarization));
         assert!(state.enabled(AiPass::MarkdownCleanup));
+        assert!(state.enabled(AiPass::CleanupSummary));
 
         state.set(AiPass::Summarization, false).unwrap();
         assert!(!state.enabled(AiPass::Summarization));

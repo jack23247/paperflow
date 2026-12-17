@@ -130,14 +130,17 @@ body {
     word-wrap: break-word;
 }
 
-/* Justified body text. hyphens: auto is a progressive enhancement; the
-   document carries lang="en", and engines without hyphenation simply
-   ignore the property. */
+/* Justified body text, the cleanup diff included: its lines carry the same
+   prose as the rest of the document, so a ragged right edge there would
+   read as an oversight rather than as intent. hyphens: auto is a
+   progressive enhancement; the document carries lang="en", and engines
+   without hyphenation simply ignore the property. */
 #content p,
 #content li,
 #content dd,
 #content dt,
-#content td {
+#content td,
+#content .diff-line {
     text-align: justify;
     hyphens: auto;
 }
@@ -190,6 +193,53 @@ body {
 #content td {
     border: 1px solid #000000;
     padding: 0.25em 0.5em;
+}
+
+/* --- The cleanup diff ---------------------------------------------------------
+    The summary of changes at the end of an adjusted page is a diff. It is shown
+    as plain text rather than as a shaded, struck-through or underlined one: a
+    line's direction is carried by the - and + markers in the markup and by the
+    Removed and Added headings around it, so nothing needs a ground or a stroke
+    to tell the two apart. That keeps the notice light to read, which matters
+    because a diff runs to far more lines than a code listing. */
+.diff {
+    margin-block: 1em;
+}
+
+/* One hunk: a group of changes close enough to belong together. */
+.diff-hunk {
+    margin-block-end: 1.25em;
+}
+
+/* The hunk, Removed and Added headings are plain headings: bold from the
+   theme's heading rule, with no ground or stroke of their own. Their margins
+   are tightened here so a hunk reads as one compact block rather than as prose
+   with a paragraph gap around every label. */
+.diff h4,
+.diff h5,
+.diff h6 {
+    margin-block: 0.6em 0.2em;
+}
+
+.diff-repeat {
+    color: #444444;
+    font-size: 0.85em;
+}
+
+/* Each line on its own with no paragraph spacing, so a hunk reads as one block
+   rather than as prose. It wraps rather than scrolling sideways: a horizontal
+   scrollbar is the one thing an e-ink panel is worst at, and a diff stays
+   readable broken across lines. */
+.diff-line {
+    margin: 0;
+    padding-block: 0.15em;
+    overflow-wrap: break-word;
+}
+
+/* The line number is wayfinding rather than content. De-emphasised, but still
+   past AAA contrast against white. */
+.diff-no {
+    color: #444444;
 }
 
 /* --- Contents hub page (toc.html) ---------------------------------------------

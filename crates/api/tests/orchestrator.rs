@@ -512,11 +512,22 @@ fn cleaner_replaces_body_markdown() {
             .join(format!("{}.md", outcome.paper.slug)),
     );
     assert!(md.contains("Zeta cleaned sentinel line."));
-    assert!(!md.contains("Zeta raw sentinel line."));
-    // The adjustment is disclosed under the full text, with measured counts.
+    // The adjustment is disclosed under the full text, with measured counts and
+    // the lines themselves.
     assert!(md.contains("adjusted by an AI model"), "{md}");
     assert!(md.contains("](#model-changes)"), "{md}");
-    assert!(md.contains("id=\"model-changes\""), "{md}");
+    let notice = md.find("id=\"model-changes\"").expect("the notice heading");
+    // The raw line is gone from the body, and survives only as a listed
+    // removal inside the notice at the very end of the page: the body carries
+    // the cleaned text, the notice records what the pass took out of it.
+    assert!(
+        !md[..notice].contains("Zeta raw sentinel line."),
+        "the raw line must not survive into the body: {md}"
+    );
+    assert!(
+        md[notice..].contains("Zeta raw sentinel line."),
+        "the notice should list what it removed: {md}"
+    );
     assert!(md.contains("- 1 line removed"), "{md}");
     assert!(md.contains("- 1 line added"), "{md}");
 }

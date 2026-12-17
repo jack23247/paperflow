@@ -543,13 +543,19 @@ impl Pipeline {
         // 5. Optional LLM cleanup of the extracted Markdown body (may be
         //    slow; still outside the lock). A failed or suspicious reply
         //    keeps the raw body, so cleanup can never lose or alter content.
-        //    When it does adjust the body, the notice measured against the
-        //    original is published under the full text.
+        //    An adjusted body is disclosed on the page; the measured notice
+        //    against the original is published only while its own switch is
+        //    on, so hiding it never hides that the text was adjusted.
+        let mut body_adjusted = false;
         let mut cleanup_notice = None;
         if self.pass_enabled(AiPass::MarkdownCleanup) {
             if let Some(cleaner) = &self.cleaner {
                 if let Some(cleaned) = cleaner.clean(&body_markdown) {
-                    cleanup_notice = md_clean::cleanup_summary(&body_markdown, &cleaned);
+                    let notice = md_clean::cleanup_summary(&body_markdown, &cleaned);
+                    body_adjusted = notice.is_some();
+                    if self.pass_enabled(AiPass::CleanupSummary) {
+                        cleanup_notice = notice;
+                    }
                     body_markdown = cleaned;
                 } else {
                     tracing::warn!("Paper {base_slug} published with raw Markdown");
@@ -610,6 +616,7 @@ impl Pipeline {
                         &body_markdown,
                         summary.as_deref(),
                         &paper.created_at,
+                        body_adjusted,
                         cleanup_notice.as_deref(),
                     ),
                 )?;

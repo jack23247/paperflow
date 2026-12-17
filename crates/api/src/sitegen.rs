@@ -593,7 +593,7 @@ mod tests {
             );
         }
         // Nothing chosen yet, so every switch reports the environment default.
-        assert_eq!(html.matches("(environment default)").count(), 3);
+        assert_eq!(html.matches("(environment default)").count(), 4);
     }
 
     #[test]
@@ -627,8 +627,8 @@ mod tests {
         let html = SiteGenerator::new()
             .with_ai(panel)
             .render_manage(&[], "Test");
-        // One chosen, two still on their environment default.
-        assert_eq!(html.matches("(environment default)").count(), 2);
+        // One chosen, three still on their environment default.
+        assert_eq!(html.matches("(environment default)").count(), 3);
     }
 
     #[test]
@@ -759,7 +759,7 @@ mod tests {
             .expect("the pass removed furniture");
         let markdown = format!(
             "## Full Text\n\n{}\n\nBody text.\n\n{}\n",
-            crate::md_clean::cleanup_disclaimer(),
+            crate::md_clean::cleanup_disclaimer(true),
             summary
         );
         let html = comrak::markdown_to_html(&markdown, &gen.options);
@@ -773,5 +773,33 @@ mod tests {
         );
         // The heading text is the link's destination, not an omission comment.
         assert!(html.contains(">Summary of changes</h3>"), "got: {html}");
+    }
+
+    #[test]
+    fn the_summary_renders_as_a_diff() {
+        // The notice is a diff whose lines are verbatim extracted text, so a
+        // removed line carrying a tag or a pipe of its own has to arrive as
+        // text rather than as markup the renderer would act on.
+        let gen = SiteGenerator::new();
+        let original = "# Running header\n7\na <b> c | d\nBody kept\n";
+        let summary = crate::md_clean::cleanup_summary(original, "Body kept\n")
+            .expect("the pass removed furniture");
+        let html = comrak::markdown_to_html(&summary, &gen.options);
+        assert!(
+            html.contains("class=\"diff\""),
+            "the notice must be a diff: {html}"
+        );
+        // Every removed line reached the page, pipe and all.
+        assert!(html.contains("# Running header"), "got: {html}");
+        assert!(html.contains("a &lt;b&gt; c | d"), "got: {html}");
+        // The angle bracket was escaped rather than read as a tag.
+        assert!(!html.contains("<b>"), "got: {html}");
+        // The marker is plain text, so the shape survives an engine that never
+        // applies the stylesheet.
+        assert!(html.contains("- # Running header"), "got: {html}");
+        // The hunk heading and the direction headings are raw HTML inside the
+        // diff block, and must reach the page as-is like its divs and spans.
+        assert!(html.contains("<h4>Hunk 1</h4>"), "got: {html}");
+        assert!(html.contains("<h5>Removed</h5>"), "got: {html}");
     }
 }
