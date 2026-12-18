@@ -504,15 +504,27 @@ impl Database {
 
     // --- Ingest jobs ----------------------------------------------------------------
 
-    /// Queue an ingestion and return its id. The caller holds the uploaded
-    /// bytes until the worker claims the job.
+    /// Queue an ingestion and return its id. The job starts in `preparing`
+    /// and stays unclaimable until [`Database::mark_ingest_job_queued`]
+    /// flips it: the caller stores the uploaded bytes first, so a worker can
+    /// never claim a job whose bytes are not held yet.
     pub fn insert_ingest_job(&self, kind: &str, created_at: &str) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO ingest_jobs (kind, status, created_at) VALUES (?1, 'queued', ?2)",
+            "INSERT INTO ingest_jobs (kind, status, created_at) VALUES (?1, 'preparing', ?2)",
             params![kind, created_at],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Make a `preparing` job claimable. Call it only once the job's bytes
+    /// are held by the in-memory ingest queue; a no-op for any other status.
+    pub fn mark_ingest_job_queued(&self, id: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE ingest_jobs SET status = 'queued' WHERE id = ?1 AND status = 'preparing'",
+            params![id],
+        )?;
+        Ok(())
     }
 
     /// One job by id, for the page that reports its progress.
@@ -575,7 +587,7 @@ impl Database {
     pub fn open_ingest_jobs(&self, limit: i64) -> Result<Vec<IngestJob>> {
         let sql = format!(
             "SELECT {INGEST_JOB_COLUMNS} FROM ingest_jobs \
-             WHERE status IN ('queued', 'running') ORDER BY id DESC LIMIT ?1"
+             WHERE status IN ('preparing', 'queued', 'running') ORDER BY id DESC LIMIT ?1"
         );
         Ok(self
             .lock()
@@ -586,12 +598,13 @@ impl Database {
 
     /// Abandon every unfinished job, returning how many.
     ///
-    /// The uploaded bytes live in memory, so a job whose process went away can
+    /// The uploaded bytes live in memory, so a job whose process went away —
+    /// including one still `preparing`, whose bytes were never stored — can
     /// never run. Saying so beats leaving a status page refreshing forever.
     pub fn abandon_open_ingest_jobs(&self, finished_at: &str, message: &str) -> Result<usize> {
         Ok(self.lock().execute(
             "UPDATE ingest_jobs SET status = 'abandoned', finished_at = ?1, message = ?2 \
-             WHERE status IN ('queued', 'running')",
+             WHERE status IN ('preparing', 'queued', 'running')",
             params![finished_at, message],
         )?)
     }
@@ -771,6 +784,13 @@ mod tests {
         let second = db.insert_ingest_job("paper", "t").unwrap();
         assert!(second > first, "jobs are claimed in the order they arrived");
 
+        // A fresh job is `preparing`: its bytes are not held yet, so no
+        // worker may claim it until the caller marks it queued.
+        assert_eq!(db.ingest_job(first).unwrap().unwrap().status, "preparing");
+        assert_eq!(db.claim_ingest_job("t0").unwrap(), None);
+        db.mark_ingest_job_queued(first).unwrap();
+        db.mark_ingest_job_queued(second).unwrap();
+
         let claimed = db.claim_ingest_job("t1").unwrap().unwrap();
         assert_eq!(claimed.id, first);
         assert_eq!(claimed.status, "running");
@@ -793,13 +813,18 @@ mod tests {
     fn restarting_abandons_the_jobs_whose_bytes_are_gone() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+        // A job that never got its bytes stored (`preparing`) is as lost as
+        // one mid-run: the bytes lived in the process that is now gone.
+        let preparing = db.insert_ingest_job("paper", "t").unwrap();
         let queued = db.insert_ingest_job("paper", "t").unwrap();
+        db.mark_ingest_job_queued(queued).unwrap();
         let running = db.insert_ingest_job("paper", "t").unwrap();
+        db.mark_ingest_job_queued(running).unwrap();
         db.claim_ingest_job("t1").unwrap().unwrap();
 
-        assert_eq!(db.abandon_open_ingest_jobs("t2", "gone").unwrap(), 2);
+        assert_eq!(db.abandon_open_ingest_jobs("t2", "gone").unwrap(), 3);
 
-        for id in [queued, running] {
+        for id in [preparing, queued, running] {
             let job = db.ingest_job(id).unwrap().unwrap();
             assert_eq!(job.status, "abandoned");
             assert_eq!(job.message, "gone");

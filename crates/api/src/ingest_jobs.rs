@@ -99,6 +99,13 @@ impl IngestQueue {
         self.lock().remove(&id)
     }
 
+    /// Drop a job's held bytes without running it. Used when the job never
+    /// reached `queued` (a full queue, or a failed transition), so the
+    /// capacity it reserved is released instead of lingering.
+    pub fn release(&self, id: i64) {
+        self.take(id);
+    }
+
     fn hold(&self, id: i64, bytes: Vec<u8>, replace: Option<String>) -> Result<(), QueueFull> {
         let mut pending = self.lock();
         let held: usize = pending.values().map(|queued| queued.bytes.len()).sum();

@@ -305,7 +305,9 @@ fn render_ingest_job(settings: &Settings, job: &IngestJob) -> Response {
                 crate::sitegen::html_escape(&job.result_slug)
             ),
         ),
-        "queued" => (
+        // `preparing` is the moment between the job row existing and its
+        // bytes being held; it answers like `queued`.
+        "queued" | "preparing" => (
             "Waiting to start".to_string(),
             "<p>Your paper is queued behind any ingestion already running.</p>\n\
              <p>With the AI features on, publishing takes several minutes. This \
@@ -1106,14 +1108,45 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         }
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
             Ok(id) => match state.queue.store(id, data.to_vec()) {
-                Ok(()) => ingest_job_redirect(&state.settings, id),
-                Err(_) => request_error(
-                    &headers,
-                    &state.settings,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "uploads are already queued; try again once one has finished",
-                    None,
-                ),
+                // The bytes are held, so the job may now become claimable.
+                // Until this flip the worker cannot see it: a job is never
+                // claimed before its bytes exist.
+                Ok(()) => match state.db.mark_ingest_job_queued(id) {
+                    Ok(()) => ingest_job_redirect(&state.settings, id),
+                    Err(exc) => {
+                        // The job can never be claimed: close it out and
+                        // release the bytes so nothing is stranded.
+                        let _ = state.db.finish_ingest_job(
+                            id,
+                            "failed",
+                            &utc_now_iso(),
+                            "",
+                            "the upload could not be queued",
+                        );
+                        state.queue.release(id);
+                        tracing::error!("could not queue the upload: {exc}");
+                        request_internal_error(&headers, &state.settings)
+                    }
+                },
+                // The queue is full: close the row out before answering, so
+                // no worker later claims a job whose bytes were never stored
+                // and records a misleading "lost upload" failure for it.
+                Err(_) => {
+                    let _ = state.db.finish_ingest_job(
+                        id,
+                        "failed",
+                        &utc_now_iso(),
+                        "",
+                        "the upload was not accepted: the queue is already full",
+                    );
+                    request_error(
+                        &headers,
+                        &state.settings,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "uploads are already queued; try again once one has finished",
+                        None,
+                    )
+                }
             },
             Err(exc) => {
                 tracing::error!("could not queue the upload: {exc}");
@@ -1374,17 +1407,44 @@ async fn form_replace_paper(
     if wants_html(&headers) {
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
             Ok(id) => match state.queue.store_replacing(id, stashed.bytes, slug) {
-                Ok(()) => ingest_job_redirect(&state.settings, id),
+                // The bytes are held, so the job may now become claimable;
+                // see the upload path for why the flip comes second.
+                Ok(()) => match state.db.mark_ingest_job_queued(id) {
+                    Ok(()) => ingest_job_redirect(&state.settings, id),
+                    Err(exc) => {
+                        let _ = state.db.finish_ingest_job(
+                            id,
+                            "failed",
+                            &utc_now_iso(),
+                            "",
+                            "the replacement could not be queued",
+                        );
+                        state.queue.release(id);
+                        tracing::error!("could not queue the replacement: {exc}");
+                        request_internal_error(&headers, &state.settings)
+                    }
+                },
                 // The stashed bytes went with the request, so a full queue costs
                 // the user a re-upload rather than the stored item: nothing has
                 // been deleted yet, and the duplicate page is waiting for them.
-                Err(_) => request_error(
-                    &headers,
-                    &state.settings,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "uploads are already queued; try again once one has finished",
-                    None,
-                ),
+                // The job row is closed out so no worker later claims a job
+                // whose bytes were never stored.
+                Err(_) => {
+                    let _ = state.db.finish_ingest_job(
+                        id,
+                        "failed",
+                        &utc_now_iso(),
+                        "",
+                        "the replacement was not accepted: the queue is already full",
+                    );
+                    request_error(
+                        &headers,
+                        &state.settings,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "uploads are already queued; try again once one has finished",
+                        None,
+                    )
+                }
             },
             Err(exc) => {
                 tracing::error!("could not queue the replacement: {exc}");
