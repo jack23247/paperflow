@@ -177,7 +177,7 @@ flowchart TD
 | `crates/api` | HTTP API, ingestion, PDF processing (pdfmd Markdown extraction, pure Rust), optional LLM summarization, persistence, site and management-page generation |
 | `crates/core` | Shared configuration, models, SQLite access, slug and time helpers |
 | `crates/bot` | Optional Telegram long-polling ingress; backend access exclusively over HTTP |
-| `converter/` | Internal Python/markitdown service converting PDF, DOCX, PPTX, XLSX and EPUB byte streams to Markdown |
+| `converter/` | Internal Python/markitdown service converting DOCX, PPTX, XLSX and EPUB byte streams to Markdown. It also accepts PDFs, but Paperflow never sends them there: papers are extracted in pure Rust by the API and documents refuse PDFs |
 | `reader/` | nginx static server and API proxy; serves the generated book and management page |
 | `reader/static/` | Markdown source (`src/`), theme (`theme/`) and generated site (`book/`) |
 
@@ -191,20 +191,23 @@ also be run independently and include their dependencies automatically.
 
 Open `/manage.html` using the **Manage** link in the reader hub. Upload a file,
 submit an article URL, or use the rename/delete forms. Successful submissions
-redirect to `{READER_URL}/manage.html` after rebuilding the site.
+redirect to `{READER_URL}/manage.html` after rebuilding the site — except a
+browser paper upload, which is queued and redirects to a status page that
+reports the outcome (see the ingestion requirements above).
 
 Management forms post same-origin to relative `/api/*` paths, which the
 reader's nginx proxies to the backend — no API base URL configuration is
 needed. JSON clients without `Accept: text/html` receive normal JSON
 responses.
 
-An ingestion finishes inside the one request that started it, so the proxy's
-timeouts are set to 900 s rather than nginx's 60 s default: the backend's own
-slowest step is capped at 900 s, and a proxy that gave up first turned a slow
-but successful upload into a 504 while the paper was published anyway. A
-gateway failure that still happens (a backend restart, or something slower
-than 900 s) answers with the themed `50x.html` the backend generates into the
-book, which says the item may well have been published regardless.
+Document, article and programmatic paper ingestions finish inside the one
+request that started them, so the proxy's timeouts are set to 900 s rather
+than nginx's 60 s default: the backend's own slowest step is capped at 900 s,
+and a proxy that gave up first turned a slow but successful upload into a 504
+while the paper was published anyway. A gateway failure that still happens (a
+backend restart, or something slower than 900 s) answers with the themed
+`50x.html` the backend generates into the book, which says the item may well
+have been published regardless.
 
 Duplicate and failed submissions are visible in the browser: the API answers a
 form post (`Accept: text/html`) with a themed error page reusing the book's
@@ -371,7 +374,7 @@ a control surface for someone who may not talk to the bot.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/papers/upload` | Upload PDF (409 on a duplicate DOI or identical bytes) |
+| POST | `/api/papers/upload` | Upload PDF (409 on identical bytes; a duplicate DOI is reported inline for JSON clients and on the upload's status page for browser uploads, which are queued) |
 | POST | `/api/papers/{slug}/replace` | Overwrite a paper with a stashed duplicate (410 once the key is spent) |
 | GET | `/api/papers` | List papers |
 | DELETE | `/api/papers/{slug}` | Delete paper |
@@ -431,6 +434,11 @@ Set both `MANAGE_USER` and `MANAGE_PASSWORD` to enable HTTP basic authentication
 for `manage.html` and the reader's `/api/` proxy. nginx generates the htpasswd
 file at startup and uses a shared authentication realm. The book remains public
 and the bot continues to access the backend directly.
+
+While these are unset, the reader prints a prominent startup warning that
+management is unauthenticated — treat it as a signal that the reader must stay
+on a trusted network. The bot behaves the same way: with `TELEGRAM_ALLOWED_USER_IDS`
+empty it warns at startup that any Telegram user can command it.
 
 **Important:** the backend's host port binds to `127.0.0.1` only, so the API
 is not reachable from the network; management traffic reaches the backend
