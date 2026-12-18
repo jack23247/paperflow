@@ -67,6 +67,8 @@ The [stash](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234
 
 **Regression test.** Pause between the two operations while repeatedly requesting an unchanged page through nginx. Every response should contain a complete page and return HTTP 200.
 
+**Accepted trade-off.** The rename-swap design is a deliberate choice over a switched `current` reference: the symlink layout changes the on-disk contract operators back up and requires reader nginx changes. The window is two renames per component (microseconds in practice) and is now documented in the README persistence section.
+
 ### F13 — Rollback can restore an outdated record
 
 [Web deletion](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/orchestrator.rs#L949-L970) reads the article before acquiring the write lock. A rename can finish between the read and lock acquisition. If deletion then fails during the build, rollback can restore the earlier title.
@@ -93,7 +95,7 @@ The [persistence section](https://github.com/jack23247/paperflow/blob/c818c74e17
 
 > Paperflow stages a complete generation on the destination filesystem and attempts to finish interrupted directory swaps on startup. A crash can leave database records and published files out of sync. Keep regular backups of the entire storage directory.
 
-Review this wording again after the recovery tests pass.
+**Fixed.** The README persistence section now uses this wording (extended with the recovery-blocks-on-failure guarantee and the transient rename window), reviewed after the F10 recovery tests passed.
 
 ## Verification priorities
 
