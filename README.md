@@ -36,7 +36,7 @@ The bot profile can also be enabled with `COMPOSE_PROFILES=bot` in `.env`.
 This section defines the intended behavior of Paperflow. Implementation
 discrepancies must be documented rather than silently changing requirements.
 
-### 3. Ingestion pipelines
+### Ingestion pipelines
 
 All pipelines publish Markdown to the source tree, update `SUMMARY.md` and
 rebuild the static site in-process. The library is organized into Papers, Web
@@ -98,9 +98,7 @@ anything still open as abandoned rather than leaving its status page refreshing
 for an answer that can never come. Finished jobs are history: done, failed and
 abandoned records are pruned after `INGEST_JOB_RETENTION_DAYS` (default 7), at
 startup and after each job completes, and a pruned job's status page then
-answers 404. Jobs still queued or running are never pruned. Re-uploading bytes
-that are already stored is still answered inline, before the upload is queued,
-because the digest is known without doing any work.
+answers 404. Jobs still queued or running are never pruned.
 
 A duplicate can be overwritten from that page. A browser will not repopulate a
 file input, so the rejected upload's bytes are held in memory for half an hour
@@ -128,7 +126,7 @@ and whose slug has since been taken by a different item is refused with 409
 rather than overwriting the newer one; one whose target is simply gone
 degrades to a plain publication.
 
-### 4. Technical constraints
+### Technical constraints
 
 - All generated pages must be usable without JavaScript.
 - Persist SQLite state, Markdown sources and generated output. Preserve compatibility with existing storage and the SQLite schema.
@@ -138,9 +136,9 @@ degrades to a plain publication.
 - The reader serves generated files read-only; content mutations go through the backend API.
 - Configure deployment through environment variables, with Compose health checks and restart policies.
 
-### 5. Reader and scope
+### Reader and scope
 
-#### D. E-ink reader
+#### E-ink reader
 
 Use a forced-light, high-contrast, monospace theme with vendored fonts, a
 structured table of contents and book-style pagination. Navigation must work
@@ -487,10 +485,11 @@ Empty storage directories are seeded automatically on first boot.
 Paperflow stages a complete generation (`src/` and `book/`) on the destination
 filesystem (`storage/static/.publish.new`), marks it complete, then swaps each
 tree into place with directory renames while the previous generation waits in
-`.publish.old`; interrupted swaps are finished (or, for an unfinished copy,
+`.publish.old`. Interrupted swaps are finished (or, for an unfinished copy,
 discarded) deterministically when the backend starts, and a failed recovery
-retains all copies and blocks publishing until a restart resolves it. A
-publication that mutates the database also journals a snapshot of the record
+retains all copies and blocks publishing until a restart resolves it.
+
+A publication that mutates the database also journals a snapshot of the record
 tables before its first mutation, and startup reconciles the journal against
 the filesystem evidence before accepting any write: with the journal's phase
 `rolling_back` — a failed operation is putting its database changes back — the
@@ -499,16 +498,18 @@ it, whatever the marker says; otherwise, with the publication marker present
 the interrupted swap is completed and the journal resolved (database and files
 agree on the new generation); and without a marker no swap began, so the
 journal's snapshot is restored and the database goes back to where the
-files are. A crash therefore cannot leave the records describing an
-item whose files never landed — but keep regular backups of the entire
-`storage` directory regardless. During a publish, a component is briefly
-absent between its two renames (microseconds in practice), so a reader
-requesting exactly then may see a transient error page. The `.publish.*`
-entries are internal: they exist only for the moments of a publish, are never
-served, and can be deleted while the stack is down. A `.publish.old` found at
-startup without its completion marker has no attributable publication; it is
-moved to `storage/static/.quarantine/` (logged, never served, never cleaned up
-automatically) — inspect it, then delete it manually.
+files are. A crash therefore cannot leave the records describing an item whose
+files never landed.
+
+Keep regular backups of the entire `storage` directory regardless. During a
+publish, a component is briefly absent between its two renames (microseconds in
+practice), so a reader requesting exactly then may see a transient error page.
+The `.publish.*` entries are internal: they exist only for the moments of a
+publish, are never served, and can be deleted while the stack is down. A
+`.publish.old` found at startup without its completion marker has no
+attributable publication; it is moved to `storage/static/.quarantine/` (logged,
+never served, never cleaned up automatically) — inspect it, then delete it
+manually.
 
 Two things in `storage/static` are owned by the image rather than by you, and
 are re-synced from it on every boot: `theme/` (the stylesheet and the vendored
