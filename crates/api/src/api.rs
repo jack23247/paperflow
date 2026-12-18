@@ -38,7 +38,12 @@
 //!   / ``POST /api/web/{slug}/replace`` — overwrite an item after a duplicate
 //!   was rejected (410 once the stashed upload has expired or been used). An
 //!   upload replaces itself with bytes held briefly by ``UploadStash``, because
-//!   a browser cannot resend a file input; an article re-posts its URL.
+//!   a browser cannot resend a file input; an article re-posts its URL. The
+//!   replacement is bound to the stored item's identity (slug *and*
+//!   ``created_at``, carried by the stash or, for articles, by a
+//!   ``target_created`` form field): a confirmation whose target was deleted
+//!   and whose slug reused by another item answers 409 instead of destroying
+//!   the newer one.
 //! * ``GET /health`` — liveness probe (200 JSON, no database access)
 //!
 //! The 303 target is an absolute ``{reader_url}/manage.html`` URL (``READER_URL``
@@ -78,7 +83,9 @@ use serde::Serialize;
 use crate::ai::AiPanel;
 use crate::converter::ConverterClient;
 use crate::ingest_jobs::{IngestQueue, KIND_PAPER};
-use crate::orchestrator::{digest_hex, DocumentError, Pipeline, PipelineError, WebFetcher};
+use crate::orchestrator::{
+    digest_hex, DocumentError, Pipeline, PipelineError, ReplaceTarget, WebFetcher,
+};
 use crate::site_coord::{BookCoordinator, BuildError};
 use crate::stash::UploadStash;
 
@@ -384,6 +391,10 @@ struct ReplaceOffer {
     /// can resend on its own and so needs no stash at all.
     field: &'static str,
     value: String,
+    /// A second hidden field, for the kinds whose identity cannot travel in
+    /// the stash: the web replace endpoint binds the confirmation to the
+    /// stored row with its `created_at`, which a reused slug cannot prove.
+    extra: Option<(&'static str, String)>,
 }
 
 /// A short human label for an error status, used as the page heading.
@@ -447,10 +458,18 @@ fn html_error(
 replacement fails, the library is left as it was. The replacement is \
 ingested again, so it may land on a different address.</p>",
         );
+        let extra = match &offer.extra {
+            Some((name, value)) => format!(
+                "\n  <input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                name,
+                crate::sitegen::html_escape(value)
+            ),
+            None => String::new(),
+        };
         body.push_str(&format!(
             "
 <form method=\"post\" action=\"{}\">
-  <input type=\"hidden\" name=\"{}\" value=\"{}\">
+  <input type=\"hidden\" name=\"{}\" value=\"{}\">{extra}
   <input type=\"submit\" value=\"Replace the existing item\">
 </form>",
             crate::sitegen::html_escape(&offer.action),
@@ -495,17 +514,19 @@ fn offer_replace(
     stash: &UploadStash,
     bytes: &[u8],
     slug: &str,
+    created_at: &str,
     filename: Option<&str>,
     action: &str,
 ) -> Option<ReplaceOffer> {
     let key = digest_hex(bytes);
-    if !stash.put(&key, slug, filename, bytes.to_vec()) {
+    if !stash.put(&key, slug, created_at, filename, bytes.to_vec()) {
         return None;
     }
     Some(ReplaceOffer {
         action: action.to_string(),
         field: "key",
         value: key,
+        extra: None,
     })
 }
 
@@ -712,6 +733,9 @@ fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineEr
         PipelineError::Paper(_) | PipelineError::Document(_) | PipelineError::Web(_) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
+        // The target is gone or belongs to another item now: the confirmation
+        // is stale, and the caller should reload rather than retry.
+        PipelineError::StaleReplacement => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     request_error(
@@ -1090,22 +1114,34 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         // page with its replace offer can still be answered here rather than
         // after a wait the user has already been told to leave.
         if let Ok(Some(slug)) = state.db.find_digest(DigestKind::Paper, &digest_hex(&data)) {
-            let detail = format!("an identical PDF is already stored as {slug}");
-            let reader_url = format!("/papers/{slug}.html");
-            let replace = offer_replace(
-                &state.stash,
-                &data,
-                &slug,
-                None,
-                &format!("/api/papers/{slug}/replace"),
-            );
-            return html_error(
-                &state.settings,
-                StatusCode::CONFLICT,
-                &detail,
-                Some(&reader_url),
-                replace.as_ref(),
-            );
+            // The offer binds the confirmation to the stored row's identity,
+            // so the record is fetched here; if it is already gone the item
+            // is not replaceable and the upload proceeds as a fresh one.
+            let created_at = state
+                .db
+                .get_paper(&slug)
+                .ok()
+                .flatten()
+                .map(|row| row.created_at);
+            if let Some(created_at) = created_at {
+                let detail = format!("an identical PDF is already stored as {slug}");
+                let reader_url = format!("/papers/{slug}.html");
+                let replace = offer_replace(
+                    &state.stash,
+                    &data,
+                    &slug,
+                    &created_at,
+                    None,
+                    &format!("/api/papers/{slug}/replace"),
+                );
+                return html_error(
+                    &state.settings,
+                    StatusCode::CONFLICT,
+                    &detail,
+                    Some(&reader_url),
+                    replace.as_ref(),
+                );
+            }
         }
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
             Ok(id) => match state.queue.store(id, data.to_vec()) {
@@ -1194,6 +1230,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                     &state.stash,
                     &data,
                     &existing.slug,
+                    &existing.created_at,
                     None,
                     &format!("/api/papers/{}/replace", existing.slug),
                 );
@@ -1221,6 +1258,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                     &state.stash,
                     &data,
                     &existing.slug,
+                    &existing.created_at,
                     None,
                     &format!("/api/papers/{}/replace", existing.slug),
                 );
@@ -1400,6 +1438,24 @@ async fn form_replace_paper(
             None,
         );
     };
+    // The confirmation must name the item it was offered for: the URL and the
+    // stash are one confirmation, and a mismatch means the page is stale.
+    if stashed.slug != slug {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::CONFLICT,
+            "the item being replaced has changed; reload the page and try again",
+            None,
+        );
+    }
+    // The target travels with the bytes, bound to the stored row's identity:
+    // the pipeline re-checks it under the write lock, so a confirmation left
+    // open across a delete-and-slug-reuse cannot overwrite the newer item.
+    let target = ReplaceTarget {
+        slug,
+        created_at: stashed.created_at,
+    };
     // A replacement runs the whole pipeline over the new bytes, which with the
     // AI passes on takes minutes: the same wait the upload form was made
     // asynchronous to avoid, and the user who clicked *Replace* is no less
@@ -1408,7 +1464,7 @@ async fn form_replace_paper(
     // upload is. Programmatic clients keep the inline answer.
     if wants_html(&headers) {
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
-            Ok(id) => match state.queue.store_replacing(id, stashed.bytes, slug) {
+            Ok(id) => match state.queue.store_replacing(id, stashed.bytes, target) {
                 // The bytes are held, so the job may now become claimable;
                 // see the upload path for why the flip comes second.
                 Ok(()) => match state.db.mark_ingest_job_queued(id) {
@@ -1456,7 +1512,7 @@ async fn form_replace_paper(
     }
     let pipeline = state.pipeline;
     let outcome =
-        tokio::task::spawn_blocking(move || pipeline.replace_paper(&stashed.bytes, &slug)).await;
+        tokio::task::spawn_blocking(move || pipeline.replace_paper(&stashed.bytes, &target)).await;
     let outcome = match outcome {
         Ok(result) => result,
         Err(_) => return request_internal_error(&headers, &state.settings),
@@ -1550,6 +1606,7 @@ async fn upload_document(
                     &state.stash,
                     &data,
                     &existing.slug,
+                    &existing.created_at,
                     Some(filename.as_str()),
                     &format!("/api/documents/{}/replace", existing.slug),
                 );
@@ -1775,12 +1832,29 @@ async fn form_replace_document(
             None,
         );
     };
+    // The confirmation must name the item it was offered for: the URL and the
+    // stash are one confirmation, and a mismatch means the page is stale.
+    if stashed.slug != slug {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::CONFLICT,
+            "the item being replaced has changed; reload the page and try again",
+            None,
+        );
+    }
     let Some(filename) = stashed.filename.clone() else {
         return request_internal_error(&headers, &state.settings);
     };
+    // The target travels with the bytes, bound to the stored row's identity
+    // (see the paper replace handler for why).
+    let target = ReplaceTarget {
+        slug,
+        created_at: stashed.created_at,
+    };
     let pipeline = state.pipeline;
     let outcome = tokio::task::spawn_blocking(move || {
-        pipeline.replace_document(&filename, &stashed.bytes, &slug)
+        pipeline.replace_document(&filename, &stashed.bytes, &target)
     })
     .await;
     let outcome = match outcome {
@@ -1860,6 +1934,9 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
                         action: format!("/api/web/{}/replace", existing.slug),
                         field: "url",
                         value: existing.url.clone(),
+                        // The web replace has no stash to carry the target's
+                        // identity, so the form posts it alongside the URL.
+                        extra: Some(("target_created", existing.created_at.clone())),
                     }),
                 );
             }
@@ -2026,9 +2103,26 @@ async fn form_replace_web(
             None,
         );
     };
+    // The web replace has no stash to carry the target's identity, so the
+    // duplicate page posts it as a hidden field: the confirmation is bound to
+    // the stored row it was offered for, and a slug reused by a different
+    // article in the meantime is rejected instead of overwritten.
+    let Some(target_created) = form_field(&body, "target_created") else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "expected a form field 'target_created' naming the stored item being replaced",
+            None,
+        );
+    };
+    let target = ReplaceTarget {
+        slug,
+        created_at: target_created,
+    };
     let pipeline = state.pipeline;
     let outcome =
-        tokio::task::spawn_blocking(move || pipeline.replace_web_article(&url, &slug)).await;
+        tokio::task::spawn_blocking(move || pipeline.replace_web_article(&url, &target)).await;
     let outcome = match outcome {
         Ok(result) => result,
         Err(_) => return request_internal_error(&headers, &state.settings),

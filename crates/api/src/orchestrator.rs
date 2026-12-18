@@ -181,6 +181,12 @@ pub enum PipelineError {
     /// builds the detail from the existing record). Boxed as above.
     #[error("article from URL already stored")]
     DuplicateWeb(Box<WebRecord>),
+    /// The item a replacement confirmation would overwrite is no longer the
+    /// one the user saw: its row is gone or its slug now belongs to another
+    /// item -> 409. The stored item is untouched; the confirmation must be
+    /// issued again against the current state.
+    #[error("the item being replaced has changed; reload the page and try again")]
+    StaleReplacement,
     /// Site build/commit failure -> 500 (the paper/article stays unpublished).
     #[error("{0}")]
     Build(#[from] BuildError),
@@ -188,6 +194,30 @@ pub enum PipelineError {
     Db(#[from] paperflow_core::db::DbError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// The stored item a replacement overwrites, bound to its identity.
+///
+/// A slug alone is not an identity: it is reused as soon as its row is
+/// gone, so a confirmation left open while the original is deleted and its
+/// slug taken by another item would destroy the *newer* item. `created_at`
+/// is immutable, so the `(slug, created_at)` pair names exactly one row for
+/// as long as it exists — a replacement whose target no longer matches is
+/// rejected with [`PipelineError::StaleReplacement`] instead of mutating
+/// whatever took the slug.
+#[derive(Debug, Clone)]
+pub struct ReplaceTarget {
+    pub slug: String,
+    /// The target row's `created_at`, exactly as stored.
+    pub created_at: String,
+}
+
+impl ReplaceTarget {
+    /// The target slug, for the slug-only identity checks inside the
+    /// pipelines (a duplicate of the item being replaced is no conflict).
+    fn slug(&self) -> &str {
+        &self.slug
+    }
 }
 
 /// Successful paper publication.
@@ -476,9 +506,8 @@ impl Pipeline {
         self.process_paper_inner(pdf_bytes, None)
     }
 
-    /// Overwrite a paper: ingest these bytes as a replacement of
-    /// `existing_slug`, removing the stored item only when the replacement
-    /// commits.
+    /// Overwrite a paper: ingest these bytes as a replacement of `target`,
+    /// removing the stored item only when the replacement commits.
     ///
     /// This is the replacement the duplicate page offers. The new item goes
     /// through dedup, the LLM passes and the staged build like any upload;
@@ -486,26 +515,30 @@ impl Pipeline {
     /// because its DOI and byte digest are the very keys being replaced, and
     /// a slug its metadata yields is reused, so an updated edition of the
     /// same paper keeps its URL. A failed replacement changes nothing: the
-    /// stored paper, its file and its digest all stay. An unknown
-    /// `existing_slug` degrades to a plain ingestion.
+    /// stored paper, its file and its digest all stay. A target whose row
+    /// is gone degrades to a plain ingestion; a target whose slug now
+    /// belongs to a *different* item is rejected with
+    /// [`PipelineError::StaleReplacement`] (see [`ReplaceTarget`]).
     pub fn replace_paper(
         &self,
         pdf_bytes: &[u8],
-        existing_slug: &str,
+        target: &ReplaceTarget,
     ) -> Result<PaperOutcome, PipelineError> {
-        if self.db.get_paper(existing_slug)?.is_none() {
+        if self.db.get_paper(&target.slug)?.is_none() {
             return self.process_paper(pdf_bytes);
         }
-        self.process_paper_inner(pdf_bytes, Some(existing_slug.to_string()))
+        self.process_paper_inner(pdf_bytes, Some(target.clone()))
     }
 
-    /// The shared ingestion; `replace` names the stored slug this run
+    /// The shared ingestion; `replace` names the stored item this run
     /// overwrites, if any.
     fn process_paper_inner(
         &self,
         pdf_bytes: &[u8],
-        replace: Option<String>,
+        replace: Option<ReplaceTarget>,
     ) -> Result<PaperOutcome, PipelineError> {
+        // The replace target's slug for the slug-only identity checks below.
+        let replace_slug = replace.as_ref().map(|t| t.slug());
         if pdf_bytes.is_empty() {
             return Err(PaperError("empty upload".into()).into());
         }
@@ -519,7 +552,7 @@ impl Pipeline {
         //    replaced with.
         let digest = digest_hex(pdf_bytes);
         if let Some(existing) = self.find_duplicate_paper(&digest)? {
-            if replace.as_deref() != Some(existing.slug.as_str()) {
+            if replace_slug != Some(existing.slug.as_str()) {
                 return Err(PipelineError::DuplicateDigestPaper(Box::new(existing)));
             }
         }
@@ -562,7 +595,7 @@ impl Pipeline {
         //    under `self.lock` before commit so concurrent uploads race-safe).
         //    The item being replaced carries the DOI by definition.
         if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
-            if replace.as_deref() != Some(existing.slug.as_str()) {
+            if replace_slug != Some(existing.slug.as_str()) {
                 return Err(PipelineError::DuplicatePaper(Box::new(existing)));
             }
         }
@@ -616,20 +649,20 @@ impl Pipeline {
             // The item being replaced is no conflict: it is the one this run
             // overwrites (same reasoning as the pre-lock checks).
             if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
-                if replace.as_deref() != Some(existing.slug.as_str()) {
+                if replace_slug != Some(existing.slug.as_str()) {
                     return Err(PipelineError::DuplicatePaper(Box::new(existing)));
                 }
             }
             // Race-safe re-check of the byte-identity dedup: a concurrent
             // upload may have claimed the digest since step 0.
             if let Some(existing) = self.find_duplicate_paper(&digest)? {
-                if replace.as_deref() != Some(existing.slug.as_str()) {
+                if replace_slug != Some(existing.slug.as_str()) {
                     return Err(PipelineError::DuplicateDigestPaper(Box::new(existing)));
                 }
             }
             // The replaced slug is about to be freed by this very commit, so
             // it does not block reusing its name.
-            let slug = unique_slug(&self.db, &base_slug, replace.as_deref())?;
+            let slug = unique_slug(&self.db, &base_slug, replace_slug)?;
             let paper = PaperRecord {
                 slug: slug.clone(),
                 title: meta.title.clone(),
@@ -640,12 +673,24 @@ impl Pipeline {
                 markdown_path: format!("papers/{slug}.md"),
                 created_at: utc_now_iso(),
             };
+            // The stale-target check belongs here: under this lock and before
+            // any mutation, the row at the target slug must still be the item
+            // this run collided with. A slug is reused once its row is gone,
+            // so a confirmation left open across a delete-and-reuse would
+            // otherwise destroy the *newer* item (see [`ReplaceTarget`]).
+            if let Some(target) = replace.as_ref() {
+                if let Some(row) = self.db.get_paper(&target.slug)? {
+                    if row.created_at != target.created_at {
+                        return Err(PipelineError::StaleReplacement);
+                    }
+                }
+            }
             // The state needed to put a replaced item back if this run fails,
             // read under the lock so no concurrent delete can slip in.
-            let previous = match replace.as_deref() {
-                Some(old) => Some((
-                    self.db.get_paper_with_summary(old)?,
-                    self.db.digest_of(DigestKind::Paper, old)?,
+            let previous = match replace.as_ref() {
+                Some(target) => Some((
+                    self.db.get_paper_with_summary(&target.slug)?,
+                    self.db.digest_of(DigestKind::Paper, &target.slug)?,
                 )),
                 None => None,
             };
@@ -659,7 +704,7 @@ impl Pipeline {
             let result = (|| -> Result<(), PipelineError> {
                 // The replaced row goes first: its slug and identity keys must
                 // be free before the replacement claims them.
-                if let Some(old) = replace.as_deref() {
+                if let Some(old) = replace_slug {
                     self.db.delete_paper(old)?;
                     self.db.delete_digests_for(DigestKind::Paper, old)?;
                 }
@@ -683,7 +728,7 @@ impl Pipeline {
                 )?;
                 // The replaced file leaves with the commit; when the slug is
                 // reused, the write above already overwrote it.
-                if let Some(old) = replace.as_deref().filter(|old| *old != slug.as_str()) {
+                if let Some(old) = replace_slug.filter(|old| *old != slug.as_str()) {
                     let _ = fs::remove_file(papers_dir.join(format!("{old}.md")));
                 }
                 self.build_and_commit(&work, &format!("paper {slug}"))
@@ -827,33 +872,36 @@ impl Pipeline {
     }
 
     /// Overwrite a web article: fetch the URL again and publish it as a
-    /// replacement of `existing_slug`, removing the stored item only when the
+    /// replacement of `target`, removing the stored item only when the
     /// replacement commits.
     ///
     /// See [`Pipeline::replace_paper`] for the shared semantics: the item
     /// being replaced is no conflict, a failed replacement changes nothing
-    /// (a fetch that fails leaves the archived copy standing), and an unknown
-    /// `existing_slug` degrades to a plain publication.
+    /// (a fetch that fails leaves the archived copy standing), a target
+    /// whose row is gone degrades to a plain publication, and a stale target
+    /// is rejected with [`PipelineError::StaleReplacement`].
     pub fn replace_web_article(
         &self,
         url: &str,
-        existing_slug: &str,
+        target: &ReplaceTarget,
     ) -> Result<WebOutcome, PipelineError> {
-        if self.db.get_web(existing_slug)?.is_none() {
+        if self.db.get_web(&target.slug)?.is_none() {
             return self.publish_web_article(url);
         }
-        self.publish_web_article_inner(url, Some(existing_slug.to_string()))
+        self.publish_web_article_inner(url, Some(target.clone()))
     }
 
-    /// The shared publication; `replace` names the stored slug this run
+    /// The shared publication; `replace` names the stored item this run
     /// overwrites, if any.
     fn publish_web_article_inner(
         &self,
         url: &str,
-        replace: Option<String>,
+        replace: Option<ReplaceTarget>,
     ) -> Result<WebOutcome, PipelineError> {
+        // The replace target's slug for the slug-only identity checks below.
+        let replace_slug = replace.as_ref().map(|t| t.slug());
         if let Some(existing) = self.db.find_web_by_url(url)? {
-            if replace.as_deref() != Some(existing.slug.as_str()) {
+            if replace_slug != Some(existing.slug.as_str()) {
                 return Err(PipelineError::DuplicateWeb(Box::new(existing)));
             }
         }
@@ -884,11 +932,11 @@ impl Pipeline {
             // meantime (all writes serialize on this lock). The item being
             // replaced is no conflict.
             if let Some(conflict) = self.db.find_web_by_url(url)? {
-                if replace.as_deref() != Some(conflict.slug.as_str()) {
+                if replace_slug != Some(conflict.slug.as_str()) {
                     return Err(PipelineError::DuplicateWeb(Box::new(conflict)));
                 }
             }
-            let slug = unique_web_slug(&self.db, &base_slug, replace.as_deref())?;
+            let slug = unique_web_slug(&self.db, &base_slug, replace_slug)?;
             let web = WebRecord {
                 slug: slug.clone(),
                 url: article.url.clone(),
@@ -896,10 +944,20 @@ impl Pipeline {
                 markdown_path: format!("web/{slug}.md"),
                 created_at: utc_now_iso(),
             };
+            // The stale-target check (see [`Pipeline::process_paper_inner`]):
+            // under this lock and before any mutation, the row at the target
+            // slug must still be the item this run collided with.
+            if let Some(target) = replace.as_ref() {
+                if let Some(row) = self.db.get_web(&target.slug)? {
+                    if row.created_at != target.created_at {
+                        return Err(PipelineError::StaleReplacement);
+                    }
+                }
+            }
             // The state needed to put a replaced article back if this run
             // fails, read under the lock.
-            let previous = match replace.as_deref() {
-                Some(old) => self.db.get_web(old)?,
+            let previous = match replace.as_ref() {
+                Some(target) => self.db.get_web(&target.slug)?,
                 None => None,
             };
             // Stage first so a staging failure leaves no database footprint
@@ -909,7 +967,7 @@ impl Pipeline {
             let result = (|| -> Result<(), PipelineError> {
                 // The replaced row goes first so its slug and URL are free
                 // before the replacement claims them.
-                if let Some(old) = replace.as_deref() {
+                if let Some(old) = replace_slug {
                     self.db.delete_web(old)?;
                 }
                 self.db.insert_web_article(&web)?;
@@ -921,7 +979,7 @@ impl Pipeline {
                 )?;
                 // The replaced file leaves with the commit; a reused slug was
                 // already overwritten by the write above.
-                if let Some(old) = replace.as_deref().filter(|old| *old != slug.as_str()) {
+                if let Some(old) = replace_slug.filter(|old| *old != slug.as_str()) {
                     let _ = fs::remove_file(web_dir.join(format!("{old}.md")));
                 }
                 self.build_and_commit(&work, &format!("web {slug}"))
@@ -1041,28 +1099,31 @@ impl Pipeline {
     /// commits.
     ///
     /// See [`Pipeline::replace_paper`] for the shared semantics: a failed
-    /// conversion leaves the stored document untouched, and an unknown
-    /// `existing_slug` degrades to a plain ingestion.
+    /// conversion leaves the stored document untouched, a target whose row
+    /// is gone degrades to a plain ingestion, and a stale target is
+    /// rejected with [`PipelineError::StaleReplacement`].
     pub fn replace_document(
         &self,
         filename: &str,
         bytes: &[u8],
-        existing_slug: &str,
+        target: &ReplaceTarget,
     ) -> Result<DocumentOutcome, PipelineError> {
-        if self.db.get_document(existing_slug)?.is_none() {
+        if self.db.get_document(&target.slug)?.is_none() {
             return self.process_document(filename, bytes);
         }
-        self.process_document_inner(filename, bytes, Some(existing_slug.to_string()))
+        self.process_document_inner(filename, bytes, Some(target.clone()))
     }
 
-    /// The shared ingestion; `replace` names the stored slug this run
+    /// The shared ingestion; `replace` names the stored item this run
     /// overwrites, if any.
     fn process_document_inner(
         &self,
         filename: &str,
         bytes: &[u8],
-        replace: Option<String>,
+        replace: Option<ReplaceTarget>,
     ) -> Result<DocumentOutcome, PipelineError> {
+        // The replace target's slug for the slug-only identity checks below.
+        let replace_slug = replace.as_ref().map(|t| t.slug());
         if bytes.is_empty() {
             return Err(DocumentError::BadUpload("empty upload".into()).into());
         }
@@ -1085,7 +1146,7 @@ impl Pipeline {
         //    conflict — those bytes are what it is being replaced with.
         let digest = digest_hex(bytes);
         if let Some(existing) = self.find_duplicate_document(&digest)? {
-            if replace.as_deref() != Some(existing.slug.as_str()) {
+            if replace_slug != Some(existing.slug.as_str()) {
                 return Err(PipelineError::DuplicateDigestDocument(Box::new(existing)));
             }
         }
@@ -1142,11 +1203,11 @@ impl Pipeline {
             // Race-safe re-check: a concurrent upload may have claimed the
             // digest since step 0. The item being replaced is no conflict.
             if let Some(existing) = self.find_duplicate_document(&digest)? {
-                if replace.as_deref() != Some(existing.slug.as_str()) {
+                if replace_slug != Some(existing.slug.as_str()) {
                     return Err(PipelineError::DuplicateDigestDocument(Box::new(existing)));
                 }
             }
-            let slug = unique_document_slug(&self.db, &base_slug, replace.as_deref())?;
+            let slug = unique_document_slug(&self.db, &base_slug, replace_slug)?;
             let document = DocumentRecord {
                 slug: slug.clone(),
                 title: title.to_string(),
@@ -1154,12 +1215,22 @@ impl Pipeline {
                 markdown_path: format!("documents/{slug}.md"),
                 created_at: utc_now_iso(),
             };
+            // The stale-target check (see [`Pipeline::process_paper_inner`]):
+            // under this lock and before any mutation, the row at the target
+            // slug must still be the item this run collided with.
+            if let Some(target) = replace.as_ref() {
+                if let Some(row) = self.db.get_document(&target.slug)? {
+                    if row.created_at != target.created_at {
+                        return Err(PipelineError::StaleReplacement);
+                    }
+                }
+            }
             // The state needed to put a replaced document back if this run
             // fails, read under the lock.
-            let previous = match replace.as_deref() {
-                Some(old) => Some((
-                    self.db.get_document(old)?,
-                    self.db.digest_of(DigestKind::Document, old)?,
+            let previous = match replace.as_ref() {
+                Some(target) => Some((
+                    self.db.get_document(&target.slug)?,
+                    self.db.digest_of(DigestKind::Document, &target.slug)?,
                 )),
                 None => None,
             };
@@ -1170,7 +1241,7 @@ impl Pipeline {
             let result = (|| -> Result<(), PipelineError> {
                 // The replaced row goes first so its slug and digest are free
                 // before the replacement claims them.
-                if let Some(old) = replace.as_deref() {
+                if let Some(old) = replace_slug {
                     self.db.delete_document(old)?;
                     self.db.delete_digests_for(DigestKind::Document, old)?;
                 }
@@ -1191,7 +1262,7 @@ impl Pipeline {
                 )?;
                 // The replaced file leaves with the commit; a reused slug was
                 // already overwritten by the write above.
-                if let Some(old) = replace.as_deref().filter(|old| *old != slug.as_str()) {
+                if let Some(old) = replace_slug.filter(|old| *old != slug.as_str()) {
                     let _ = fs::remove_file(documents_dir.join(format!("{old}.md")));
                 }
                 self.build_and_commit(&work, &format!("document {slug}"))

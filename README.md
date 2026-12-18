@@ -114,7 +114,14 @@ pipeline over new bytes, and the person who pressed *Replace* is no less
 willing to wait for an answer than the one who filled in the form. Documents
 and articles still run inside their own request.
 
-Pressing the button twice is refused: a key works once.
+Pressing the button twice is refused: a key works once. A replacement is also
+bound to the *identity* of the stored item, not just its slug — a slug is
+reused as soon as its row is gone. For uploads the identity rides in the stash;
+the article replace endpoint takes it as a `target_created` form field (the
+duplicate page posts it; direct API callers must too). A confirmation whose
+target was deleted and whose slug has since been taken by a different item is
+refused with 409 rather than overwriting the newer one; one whose target is
+simply gone degrades to a plain publication.
 
 ### 4. Technical constraints
 
@@ -377,17 +384,17 @@ a control surface for someone who may not talk to the bot.
 | Method | Endpoint | Purpose |
 |---|---|---|
 | POST | `/api/papers/upload` | Upload PDF (409 on identical bytes; a duplicate DOI is reported inline for JSON clients and on the upload's status page for browser uploads, which are queued) |
-| POST | `/api/papers/{slug}/replace` | Overwrite a paper with a stashed duplicate (410 once the key is spent) |
+| POST | `/api/papers/{slug}/replace` | Overwrite a paper with a stashed duplicate (410 once the key is spent; 409 if the target's slug was reused by another item) |
 | GET | `/api/papers` | List papers |
 | DELETE | `/api/papers/{slug}` | Delete paper |
 | POST | `/api/documents/upload` | Upload document (409 on identical bytes) |
-| POST | `/api/documents/{slug}/replace` | Overwrite a document with a stashed duplicate |
+| POST | `/api/documents/{slug}/replace` | Overwrite a document with a stashed duplicate (409 if the target's slug was reused by another item) |
 | GET | `/api/documents` | List documents |
 | GET | `/api/documents/{slug}` | Retrieve document |
 | DELETE | `/api/documents/{slug}` | Delete document |
 | POST | `/api/documents/{slug}/rename` | Rename document |
 | POST | `/api/web` | Ingest article URL |
-| POST | `/api/web/{slug}/replace` | Overwrite an article by fetching its URL again |
+| POST | `/api/web/{slug}/replace` | Overwrite an article by fetching its URL again (requires a `target_created` field binding the replacement to the stored item; 400 without it, 409 if stale) |
 | GET | `/api/web` | List articles |
 | DELETE | `/api/web/{slug}` | Delete article |
 | GET | `/api/system/status` | Pipeline health, storage and build status |

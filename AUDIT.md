@@ -59,6 +59,8 @@ The [stash](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234
 
 **Regression test.** Confirm a replacement after deleting the original and creating a different item at the same slug. Verify that the newer item and digest survive. Repeat with a delayed paper job and an article refresh.
 
+**Fixed.** Records have no exposed stable ID (the schema is frozen), so confirmations are bound to `(slug, created_at)` — the immutable pair that names exactly one row. The stash and the queued-paper target carry it; the web replace endpoint requires a `target_created` form field (a deliberate contract tightening, documented in the README). All three pipelines verify the target under the processing lock before any mutation and answer `PipelineError::StaleReplacement` (HTTP 409); a target whose row is gone still degrades to a plain publication. The confirm handlers also reject a route slug that disagrees with the stash. Regression tests cover the audit's scenario for papers (queued worker path), documents (stash flow) and articles (HTTP level), each asserting the newer item and its digest survive.
+
 ### F12 — Readers can encounter a missing book during publication
 
 [Two successive renames](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L289-L301) move the live directory aside and install the new one. Between them the live path is absent. A reader can see a transient error even when publication succeeds.

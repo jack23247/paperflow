@@ -26,7 +26,7 @@ use paperflow_core::db::Database;
 use paperflow_core::models::IngestJob;
 use paperflow_core::timeutil::utc_now_iso;
 
-use crate::orchestrator::{Pipeline, PipelineError};
+use crate::orchestrator::{Pipeline, PipelineError, ReplaceTarget};
 
 /// The job kind this module queues.
 pub const KIND_PAPER: &str = "paper";
@@ -37,16 +37,19 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
 /// Why a job a previous process left open can never be run.
 pub const ABANDONED: &str = "the backend restarted before this upload could be processed";
 
-/// What a queued job needs in order to run: the bytes, and the slug of the
-/// item to overwrite when the job is a replacement rather than a fresh
+/// What a queued job needs in order to run: the bytes, and the identity of
+/// the item to overwrite when the job is a replacement rather than a fresh
 /// ingestion.
 ///
 /// The target travels with the bytes rather than in a column of the job row.
 /// The row's shape is a contract with volumes already in the field, and a
 /// replacement that could not name its target is one that should never run.
+/// The full [`ReplaceTarget`] (not just the slug) travels for the same
+/// reason: by the time the worker runs, the target's slug may belong to a
+/// different item, and only the bound identity can tell.
 struct Queued {
     bytes: Vec<u8>,
-    replace: Option<String>,
+    replace: Option<ReplaceTarget>,
 }
 
 /// The uploaded bytes waiting for the worker, keyed by job id.
@@ -92,7 +95,7 @@ impl IngestQueue {
         &self,
         id: i64,
         bytes: Vec<u8>,
-        replace: String,
+        replace: ReplaceTarget,
     ) -> Result<(), QueueFull> {
         self.hold(id, bytes, Some(replace))
     }
@@ -109,7 +112,12 @@ impl IngestQueue {
         self.take(id);
     }
 
-    fn hold(&self, id: i64, bytes: Vec<u8>, replace: Option<String>) -> Result<(), QueueFull> {
+    fn hold(
+        &self,
+        id: i64,
+        bytes: Vec<u8>,
+        replace: Option<ReplaceTarget>,
+    ) -> Result<(), QueueFull> {
         let mut pending = self.lock();
         let held: usize = pending.values().map(|queued| queued.bytes.len()).sum();
         if held.saturating_add(bytes.len()) > self.max_bytes {
@@ -217,8 +225,8 @@ fn process_claimed(pipeline: &Pipeline, db: &Database, queue: &IngestQueue, job:
         return;
     };
     let Queued { bytes, replace } = queued;
-    let ran = match &replace {
-        Some(slug) => pipeline.replace_paper(&bytes, slug),
+    let ran = match replace.as_ref() {
+        Some(target) => pipeline.replace_paper(&bytes, target),
         None => pipeline.process_paper(&bytes),
     };
     let (status, slug, message) = match ran {
@@ -283,15 +291,26 @@ mod tests {
 
     #[test]
     fn a_replacement_carries_the_item_it_overwrites() {
-        // A queued replacement has to know what it is replacing: the target
-        // travels with the bytes and is not recovered from the database later.
+        // A queued replacement has to know what it is replacing — bound to
+        // its identity, not just its slug: the target travels with the bytes
+        // and is not recovered from the database later, and by run time the
+        // slug may belong to a different item.
         let queue = IngestQueue::new(1024);
         queue.store(1, b"pdf".to_vec()).unwrap();
         queue
-            .store_replacing(2, b"pdf".to_vec(), "old-slug".to_string())
+            .store_replacing(
+                2,
+                b"pdf".to_vec(),
+                ReplaceTarget {
+                    slug: "old-slug".to_string(),
+                    created_at: "t0".to_string(),
+                },
+            )
             .unwrap();
-        assert_eq!(queue.take(1).unwrap().replace, None);
-        assert_eq!(queue.take(2).unwrap().replace.as_deref(), Some("old-slug"));
+        assert!(queue.take(1).unwrap().replace.is_none());
+        let replace = queue.take(2).unwrap().replace.expect("target");
+        assert_eq!(replace.slug, "old-slug");
+        assert_eq!(replace.created_at, "t0");
     }
 
     #[test]

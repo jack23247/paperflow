@@ -18,7 +18,7 @@ use common::{
 };
 use paperflow_api::converter::ConverterClient;
 use paperflow_api::orchestrator::{
-    Cleaner, DocumentError, Pipeline, PipelineError, Repairer, WebFetcher,
+    Cleaner, DocumentError, Pipeline, PipelineError, Repairer, ReplaceTarget, WebFetcher,
 };
 use paperflow_api::site_coord::BookCoordinator;
 use paperflow_core::db::Database;
@@ -605,9 +605,13 @@ fn a_replacement_that_cannot_be_extracted_keeps_the_original() {
 
     // Garbage bytes: the replacement fails at extraction, before anything is
     // deleted.
+    let target = ReplaceTarget {
+        slug: first.paper.slug.clone(),
+        created_at: first.paper.created_at.clone(),
+    };
     let err = h
         .pipeline
-        .replace_paper(b"not a pdf at all", &first.paper.slug)
+        .replace_paper(b"not a pdf at all", &target)
         .unwrap_err();
     assert!(matches!(err, PipelineError::Paper(_)), "{err:?}");
 
@@ -646,10 +650,11 @@ fn a_web_replacement_whose_fetch_fails_keeps_the_archived_copy() {
     let first = h.pipeline.publish_web_article(url).unwrap();
 
     // The site is down for the replacement fetch.
-    let err = h
-        .pipeline
-        .replace_web_article(url, &first.web.slug)
-        .unwrap_err();
+    let target = ReplaceTarget {
+        slug: first.web.slug.clone(),
+        created_at: first.web.created_at.clone(),
+    };
+    let err = h.pipeline.replace_web_article(url, &target).unwrap_err();
     assert!(matches!(err, PipelineError::Web(_)), "{err:?}");
 
     // The archived copy survives, file and row alike.
@@ -677,9 +682,13 @@ fn a_document_replacement_whose_conversion_fails_keeps_the_original() {
         .process_document("note.md", b"# Note\n\nbody\n")
         .unwrap();
 
+    let target = ReplaceTarget {
+        slug: first.document.slug.clone(),
+        created_at: first.document.created_at.clone(),
+    };
     let err = h
         .pipeline
-        .replace_document("deck.docx", b"bytes", &first.document.slug)
+        .replace_document("deck.docx", b"bytes", &target)
         .unwrap_err();
     assert!(matches!(err, PipelineError::Document(_)), "{err:?}");
 
@@ -706,10 +715,11 @@ fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
     let second_pdf = build_pdf_with_gap(&["Edition One", "second body text"], None, None, 48);
     let first = h.pipeline.process_paper(&first_pdf).unwrap();
 
-    let second = h
-        .pipeline
-        .replace_paper(&second_pdf, &first.paper.slug)
-        .unwrap();
+    let target = ReplaceTarget {
+        slug: first.paper.slug.clone(),
+        created_at: first.paper.created_at.clone(),
+    };
+    let second = h.pipeline.replace_paper(&second_pdf, &target).unwrap();
 
     // Same slug, one row, and the published content is the new one.
     assert_eq!(second.paper.slug, first.paper.slug);
@@ -726,6 +736,164 @@ fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
     // The old bytes are no longer stored, so they can be re-uploaded — the
     // replacement took their place, exactly as a delete would have.
     assert!(h.pipeline.process_paper(&first_pdf).is_ok());
+}
+
+// --- Stale replacement targets -------------------------------------------------------------
+
+#[test]
+fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
+    // The audit's scenario: a confirmation left open while the original is
+    // deleted and its slug taken by a *different* item. The target is bound
+    // to the stored row's identity, so the stale confirmation is rejected
+    // and the newer item survives.
+    let h = paper_harness();
+    let first_pdf = build_pdf(
+        &["Edition One", "first body text"],
+        Some("Edition One"),
+        None,
+    );
+    let first = h.pipeline.process_paper(&first_pdf).unwrap();
+    let slug = first.paper.slug.clone();
+    let stale_target = ReplaceTarget {
+        slug: slug.clone(),
+        created_at: first.paper.created_at.clone(),
+    };
+
+    // The original goes away and a different paper takes its slug.
+    assert!(h.pipeline.delete_paper(&slug).unwrap());
+    let second_pdf = build_pdf(
+        &["Edition One", "second body text"],
+        Some("Edition One"),
+        None,
+    );
+    let second = h.pipeline.process_paper(&second_pdf).unwrap();
+    assert_eq!(second.paper.slug, slug, "the fixture must reuse the slug");
+
+    // The stale confirmation is rejected …
+    let err = h
+        .pipeline
+        .replace_paper(&first_pdf, &stale_target)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::StaleReplacement), "{err:?}");
+
+    // … and the newer item survives row, digest and file alike.
+    let row = h.db.get_paper(&slug).unwrap().unwrap();
+    assert_eq!(row.created_at, second.paper.created_at);
+    let dup = h.pipeline.process_paper(&second_pdf).unwrap_err();
+    assert!(
+        matches!(dup, PipelineError::DuplicateDigestPaper(_)),
+        "{dup:?}"
+    );
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.contains("second body text"), "{md}");
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_stale_web_replacement_never_touches_the_article_that_reused_the_slug() {
+    let h = harness(
+        Arc::new(ArticleFetcher {
+            title: "Raced Article",
+        }),
+        None,
+        None,
+    );
+    let first = h
+        .pipeline
+        .publish_web_article("https://example.com/first")
+        .unwrap();
+    let slug = first.web.slug.clone();
+    let stale_target = ReplaceTarget {
+        slug: slug.clone(),
+        created_at: first.web.created_at.clone(),
+    };
+
+    // The original goes away and a different article takes its slug.
+    assert!(h.pipeline.delete_web_article(&slug).unwrap());
+    let second = h
+        .pipeline
+        .publish_web_article("https://example.com/second")
+        .unwrap();
+    assert_eq!(second.web.slug, slug, "the fixture must reuse the slug");
+
+    // The stale confirmation is rejected …
+    let err = h
+        .pipeline
+        .replace_web_article("https://example.com/first", &stale_target)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::StaleReplacement), "{err:?}");
+
+    // … and the newer article survives, URL and file alike.
+    let row = h.db.get_web(&slug).unwrap().unwrap();
+    assert_eq!(row.url, "https://example.com/second");
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{slug}.md"))
+        .is_file());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_stale_document_replacement_never_touches_the_item_that_reused_the_slug() {
+    let (h, _converter) = doc_harness(vec![]);
+    let first = h
+        .pipeline
+        .process_document("note.md", b"# Note\n\nfirst body\n")
+        .unwrap();
+    let slug = first.document.slug.clone();
+    let stale_target = ReplaceTarget {
+        slug: slug.clone(),
+        created_at: first.document.created_at.clone(),
+    };
+
+    // The original goes away and a different document takes its slug.
+    assert!(h.pipeline.delete_document(&slug).unwrap());
+    let second = h
+        .pipeline
+        .process_document("note.txt", b"second body text\n")
+        .unwrap();
+    assert_eq!(
+        second.document.slug, slug,
+        "the fixture must reuse the slug"
+    );
+
+    // The stale confirmation is rejected …
+    let err = h
+        .pipeline
+        .replace_document("replacement.md", b"# New\n\nnew body\n", &stale_target)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::StaleReplacement), "{err:?}");
+
+    // … and the newer item survives, digest included: its exact bytes are
+    // still recognised as stored.
+    let row = h.db.get_document(&slug).unwrap().unwrap();
+    assert_eq!(row.created_at, second.document.created_at);
+    let dup = h
+        .pipeline
+        .process_document("whatever.txt", b"second body text\n")
+        .unwrap_err();
+    assert!(
+        matches!(dup, PipelineError::DuplicateDigestDocument(_)),
+        "{dup:?}"
+    );
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.contains("second body text"), "{md}");
+    assert_work_clean(&h);
 }
 
 #[test]

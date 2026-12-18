@@ -140,6 +140,13 @@ fn form_request_with_html(uri: &str, pairs: &[(&str, &str)]) -> Request<Body> {
     request
 }
 
+/// The replacement form's action from an HTML duplicate page.
+fn offer_action(page: &str) -> Option<String> {
+    page.split_once("<form method=\"post\" action=\"")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .map(str::to_string)
+}
+
 fn upload_request(pdf: &[u8], filename: &str) -> Request<Body> {
     let boundary = "----paperflowtestboundary7654321";
     let mut body: Vec<u8> = format!(
@@ -491,6 +498,258 @@ async fn a_browser_replacement_is_queued_like_an_upload() {
     assert_eq!(api.db.list_papers().unwrap().len(), 1);
 }
 
+// --- Stale replacement confirmations --------------------------------------------------------
+
+#[tokio::test]
+async fn a_stale_queued_replacement_fails_and_the_newer_paper_survives() {
+    // The audit's scenario on the queued path: a confirmation left open while
+    // the original is deleted and its slug taken by a different paper. The
+    // queued replacement carries the bound identity, the worker refuses it,
+    // and the newer paper survives.
+    let (_temp, api) = setup(None);
+    let first = build_pdf(
+        &["Stale Target Paper", "first body text"],
+        Some("Stale Target Paper"),
+        None,
+    );
+    let mut upload = upload_request(&first, "paper.pdf");
+    upload
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, _body) = send(&api.router, upload).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(drain(&api), 1);
+    let papers = api.db.list_papers().unwrap();
+    assert_eq!(papers.len(), 1);
+    let slug = papers[0].slug.clone();
+
+    // The same bytes again are answered inline as a duplicate with an offer.
+    let mut again = upload_request(&first, "paper.pdf");
+    again
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, again).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    let key = hidden_field(&page, "key").expect("the offer carries the stashed upload");
+
+    // The original is deleted and a different paper takes its slug.
+    let (status, _headers, _body) = send(
+        &api.router,
+        empty_request(Method::DELETE, &format!("/api/papers/{slug}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let second = build_pdf(
+        &["Stale Target Paper", "second body text"],
+        Some("Stale Target Paper"),
+        None,
+    );
+    let mut upload2 = upload_request(&second, "paper.pdf");
+    upload2
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, _body) = send(&api.router, upload2).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(drain(&api), 1);
+    let papers = api.db.list_papers().unwrap();
+    assert_eq!(papers.len(), 1);
+    assert_eq!(papers[0].slug, slug, "the fixture must reuse the slug");
+
+    // The stale confirmation queues a replacement job like any other …
+    let (status, headers, _body) = send(
+        &api.router,
+        form_request_with_html(
+            &format!("/api/papers/{slug}/replace"),
+            &[("key", key.as_str())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let path = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("the redirect names the job page")
+        .split_once("/api/ingest/jobs/")
+        .expect("the redirect points at a job")
+        .1
+        .to_string();
+
+    // … and the worker refuses it: the job fails saying the target changed,
+    // while the newer paper survives row and digest alike.
+    assert_eq!(drain(&api), 1);
+    let job = api
+        .db
+        .ingest_job(path.parse().unwrap())
+        .unwrap()
+        .expect("the job exists");
+    assert_eq!(job.status, "failed");
+    assert!(
+        job.message.contains("has changed"),
+        "unexpected message: {}",
+        job.message
+    );
+    let papers = api.db.list_papers().unwrap();
+    assert_eq!(papers.len(), 1);
+    let dup = api.pipeline.process_paper(&second).unwrap_err();
+    assert!(
+        matches!(
+            dup,
+            paperflow_api::orchestrator::PipelineError::DuplicateDigestPaper(_)
+        ),
+        "{dup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_document_confirmation_is_refused_and_the_newer_document_survives() {
+    // The stash flow end to end: the offer binds the confirmation to the
+    // stored row, and a confirmation left open across a delete-and-reuse is
+    // refused with 409 instead of destroying the newer item.
+    let (_temp, api) = doc_setup(vec![]);
+    let bytes = b"# Note\n\nfirst body\n".to_vec();
+    let (status, _headers, body) = upload_document(&api.router, &bytes, "note.md").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    // Identical bytes again, from a browser: 409 with a replacement offer.
+    let mut again = document_upload_request(&bytes, "note.md");
+    again
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, again).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    let action = offer_action(&page).expect("the duplicate page offers a replacement");
+    let key = hidden_field(&page, "key").expect("the offer carries the stashed upload");
+
+    // The original is deleted and a different document takes its slug.
+    let (status, _headers, _body) = send(
+        &api.router,
+        empty_request(Method::DELETE, &format!("/api/documents/{slug}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let newer = b"second body text\n".to_vec();
+    let (status, _headers, body) = upload_document(&api.router, &newer, "note.txt").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        json_body(&body)["slug"].as_str().unwrap(),
+        slug,
+        "the fixture must reuse the slug"
+    );
+
+    // The stale confirmation is refused …
+    let (status, _headers, _body) =
+        send(&api.router, form_request(&action, &[("key", key.as_str())])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // … and the newer document survives, digest included.
+    let (status, _headers, _body) = upload_document(&api.router, &newer, "whatever.txt").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the newer item's digest must survive"
+    );
+    let (status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/documents/{slug}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["slug"].as_str().unwrap(), slug);
+}
+
+#[tokio::test]
+async fn a_stale_web_confirmation_is_refused_and_the_newer_article_survives() {
+    // The web replace has no stash, so the duplicate page posts the stored
+    // row's identity as a hidden field; a stale confirmation is refused with
+    // 409, and one without the identity field at all is a bad request.
+    let (_temp, api) = setup(Some(Arc::new(ArticleFetcher)));
+    let (status, _headers, body) = send(
+        &api.router,
+        json_request(
+            Method::POST,
+            "/api/web",
+            json!({"url": "https://example.com/first"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+
+    // The duplicate page binds its confirmation to the stored row.
+    let mut dup = json_request(
+        Method::POST,
+        "/api/web",
+        json!({"url": "https://example.com/first"}),
+    );
+    dup.headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, _headers, body) = send(&api.router, dup).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    let url_field = hidden_field(&page, "url").expect("the offer carries the URL");
+    let target_created =
+        hidden_field(&page, "target_created").expect("the offer binds the row identity");
+
+    // The original is deleted and a different article takes its slug.
+    let (status, _headers, _body) = send(
+        &api.router,
+        empty_request(Method::DELETE, &format!("/api/web/{slug}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _headers, body) = send(
+        &api.router,
+        json_request(
+            Method::POST,
+            "/api/web",
+            json!({"url": "https://example.com/second"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        json_body(&body)["slug"].as_str().unwrap(),
+        slug,
+        "the fixture must reuse the slug"
+    );
+
+    // The stale confirmation is refused …
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            &format!("/api/web/{slug}/replace"),
+            &[
+                ("url", url_field.as_str()),
+                ("target_created", target_created.as_str()),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // … and the newer article survives.
+    let (status, _headers, body) = send(&api.router, empty_request(Method::GET, "/api/web")).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = json_body(&body);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["url"], "https://example.com/second");
+
+    // A confirmation without the identity field is a bad request: the
+    // endpoint cannot tell stale from fresh without it.
+    let (status, _headers, _body) = send(
+        &api.router,
+        form_request(
+            &format!("/api/web/{slug}/replace"),
+            &[("url", "https://example.com/first")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn a_queued_upload_that_is_a_duplicate_is_said_on_its_own_page() {
     // A byte-identical re-upload is answered inline (see the tests above), but a
@@ -716,11 +975,18 @@ async fn replacing_an_article_fetches_it_again() {
         json_request(Method::POST, "/api/web", json!({"url": url})),
     )
     .await;
-    let slug = json_body(&body)["slug"].as_str().unwrap().to_string();
+    let created = json_body(&body);
+    let slug = created["slug"].as_str().unwrap().to_string();
+    let target_created = created["created_at"].as_str().unwrap().to_string();
 
+    // The replacement is bound to the stored row's identity: the duplicate
+    // page posts `target_created` alongside the URL, and so does any client.
     let (status, _headers, _body) = send(
         &api.router,
-        form_request(&format!("/api/web/{slug}/replace"), &[("url", url)]),
+        form_request(
+            &format!("/api/web/{slug}/replace"),
+            &[("url", url), ("target_created", target_created.as_str())],
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
