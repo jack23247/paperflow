@@ -123,14 +123,25 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
 -- mutation; a crash mid-publication is reconciled at startup — the snapshot
 -- is restored (the live tree is still the previous generation) or the row is
 -- resolved (the interrupted swap was completed) — before any write is
--- accepted. Existing volumes gain the table on next open.
+-- accepted. The phase records rollback intent: `''` while the operation is
+-- still mutating, `rolling_back` once its compensation has begun, so a
+-- retained publication marker is never mistaken for "the new generation is
+-- authoritative". Existing volumes gain the table (and the column) on next
+-- open.
 CREATE TABLE IF NOT EXISTS publication_journal (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     op TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     payload TEXT NOT NULL
 );
 "#;
+
+/// The journal phase a failed operation records before it rolls its database
+/// changes back. While the phase holds this value, the *previous* generation
+/// is authoritative: startup recovery retracts the files to it instead of
+/// finishing the interrupted swap, and reconciliation reverts the journal.
+pub const JOURNAL_PHASE_ROLLING_BACK: &str = "rolling_back";
 
 /// Thread-safe wrapper around a single SQLite connection.
 pub struct Database {
@@ -146,6 +157,19 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
+        // Additive migration: a volume created before the journal carried a
+        // phase keeps its row; the column is added with the default. Fresh
+        // volumes already have it from the schema above.
+        let has_phase: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('publication_journal') WHERE name = 'phase'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_phase == 0 {
+            conn.execute_batch(
+                "ALTER TABLE publication_journal ADD COLUMN phase TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -696,6 +720,34 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// The phase of the pending publication, if the journal holds one:
+    /// `""` while the operation is still mutating,
+    /// [`JOURNAL_PHASE_ROLLING_BACK`] once its compensation has begun.
+    /// Startup reads this before the coordinator recovers: the phase, not
+    /// the marker alone, says which generation is authoritative.
+    pub fn publication_phase(&self) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT phase FROM publication_journal WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Record the rollback intent: a failed operation is about to put its
+    /// database changes back. Best effort — callers log a failure — and
+    /// gone with the journal row: resolving or reverting removes it, and
+    /// the next operation's snapshot starts over at `""`.
+    pub fn set_publication_rolling_back(&self) -> Result<()> {
+        self.lock().execute(
+            "UPDATE publication_journal SET phase = ?1 WHERE id = 1",
+            params![JOURNAL_PHASE_ROLLING_BACK],
+        )?;
+        Ok(())
     }
 
     /// Clear the journal: the pending publication is confirmed and needs no
@@ -1291,6 +1343,65 @@ mod tests {
             db.get_paper("some-paper").unwrap().unwrap().title,
             "First Title",
             "revert undoes the latest operation only"
+        );
+    }
+
+    #[test]
+    fn the_phase_tracks_the_rollback_intent_and_migrates_legacy_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paperflow.db");
+        let db = Database::open(&path).unwrap();
+
+        // A fresh snapshot is mutating: the empty phase is the default.
+        db.begin_publication("op").unwrap();
+        assert_eq!(db.publication_phase().unwrap().as_deref(), Some(""));
+
+        // Recording the intent is what the compensation handlers do before
+        // they touch rows; the next snapshot starts over at "".
+        db.set_publication_rolling_back().unwrap();
+        assert_eq!(
+            db.publication_phase().unwrap().as_deref(),
+            Some(JOURNAL_PHASE_ROLLING_BACK)
+        );
+        db.revert_publication().unwrap();
+        assert!(db.publication_phase().unwrap().is_none());
+        db.begin_publication("op-2").unwrap();
+        assert_eq!(
+            db.publication_phase().unwrap().as_deref(),
+            Some(""),
+            "a new snapshot must not inherit the previous operation's intent"
+        );
+        db.revert_publication().unwrap();
+
+        // A volume from before the column existed (the journal shipped in
+        // 9d4f3e8 without a phase): opening it adds the column and keeps
+        // the pending row — a legacy journal was always mid-mutation, so
+        // its phase is the default "".
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE legacy_journal (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     op TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     payload TEXT NOT NULL
+                 );
+                 INSERT INTO legacy_journal VALUES (1, 'legacy-op', 't0', '{}');
+                 DROP TABLE publication_journal;
+                 ALTER TABLE legacy_journal RENAME TO publication_journal;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.pending_publication().unwrap().as_deref(),
+            Some("legacy-op")
+        );
+        assert_eq!(db.publication_phase().unwrap().as_deref(), Some(""));
+        db.set_publication_rolling_back().unwrap();
+        assert_eq!(
+            db.publication_phase().unwrap().as_deref(),
+            Some(JOURNAL_PHASE_ROLLING_BACK)
         );
     }
 }

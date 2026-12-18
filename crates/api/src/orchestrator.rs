@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use paperflow_core::config::Settings;
-use paperflow_core::db::Database;
+use paperflow_core::db::{Database, JOURNAL_PHASE_ROLLING_BACK};
 use paperflow_core::models::{
     AiPass, BuildRecord, DigestKind, DocumentRecord, FetchedArticle, PaperMetadata, PaperRecord,
     WebRecord,
@@ -353,6 +353,12 @@ impl Pipeline {
     /// and `GET /api/system/ai`.
     pub fn ai(&self) -> &AiState {
         &self.ai
+    }
+
+    /// The coordinator behind the pipeline — exposed for tests that must
+    /// reach the commit machinery (fault injection, restart simulation).
+    pub fn coordinator(&self) -> &BookCoordinator {
+        &self.coordinator
     }
 
     /// Whether `pass` runs on the next ingestion.
@@ -753,6 +759,15 @@ impl Pipeline {
                 self.build_and_commit(&work, &format!("paper {slug}"))
             })();
             if let Err(exc) = result {
+                // Record the rollback intent before touching rows: a crash
+                // here must not let startup recovery read a retained
+                // publication marker as "the new generation is authoritative"
+                // while the database goes back (audit F18). Best effort — a
+                // database that cannot record the intent cannot roll itself
+                // back either.
+                if let Err(intent) = self.db.set_publication_rolling_back() {
+                    tracing::error!("could not record the rollback intent: {intent}");
+                }
                 self.coordinator.discard(&work);
                 let _ = self.db.delete_digests_for(DigestKind::Paper, &slug);
                 let _ = self.db.delete_paper(&slug);
@@ -821,6 +836,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("delete paper {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             // Roll back: re-insert the row and its digest (best effort — a
             // failing database cannot roll itself back).
@@ -871,6 +891,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("rename paper {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             if let Err(rollback) = self.db.rename_paper(slug, &paper.title) {
                 tracing::error!("paper rename rollback failed: {rollback}");
@@ -1015,6 +1040,15 @@ impl Pipeline {
                 self.build_and_commit(&work, &format!("web {slug}"))
             })();
             if let Err(exc) = result {
+                // Record the rollback intent before touching rows: a crash
+                // here must not let startup recovery read a retained
+                // publication marker as "the new generation is authoritative"
+                // while the database goes back (audit F18). Best effort — a
+                // database that cannot record the intent cannot roll itself
+                // back either.
+                if let Err(intent) = self.db.set_publication_rolling_back() {
+                    tracing::error!("could not record the rollback intent: {intent}");
+                }
                 self.coordinator.discard(&work);
                 let _ = self.db.delete_web(&slug);
                 // Put the replaced article back, but only if this scope
@@ -1057,6 +1091,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("delete web {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             if let Err(rollback) = self.db.insert_web_article(&web) {
                 tracing::error!("web delete rollback failed: {rollback}");
@@ -1096,6 +1135,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("rename web {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             if let Err(rollback) = self.db.rename_web(slug, &web.title) {
                 tracing::error!("web rename rollback failed: {rollback}");
@@ -1309,6 +1353,15 @@ impl Pipeline {
                 self.build_and_commit(&work, &format!("document {slug}"))
             })();
             if let Err(exc) = result {
+                // Record the rollback intent before touching rows: a crash
+                // here must not let startup recovery read a retained
+                // publication marker as "the new generation is authoritative"
+                // while the database goes back (audit F18). Best effort — a
+                // database that cannot record the intent cannot roll itself
+                // back either.
+                if let Err(intent) = self.db.set_publication_rolling_back() {
+                    tracing::error!("could not record the rollback intent: {intent}");
+                }
                 self.coordinator.discard(&work);
                 let _ = self.db.delete_digests_for(DigestKind::Document, &slug);
                 let _ = self.db.delete_document(&slug);
@@ -1376,6 +1429,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("delete document {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             // Roll back: re-insert the row and its digest (best effort — a
             // failing database cannot roll itself back).
@@ -1425,6 +1483,11 @@ impl Pipeline {
             self.build_and_commit(&work, &format!("rename document {slug}"))
         })();
         if let Err(exc) = result {
+            // Record the rollback intent before touching rows (see the
+            // publishing paths for why).
+            if let Err(intent) = self.db.set_publication_rolling_back() {
+                tracing::error!("could not record the rollback intent: {intent}");
+            }
             self.coordinator.discard(&work);
             if let Err(rollback) = self.db.rename_document(slug, &document.title) {
                 tracing::error!("document rename rollback failed: {rollback}");
@@ -1553,16 +1616,22 @@ impl Pipeline {
 ///
 /// A pipeline operation journals a snapshot of the record tables before its
 /// first mutation ([`Database::begin_publication`]); a crash mid-operation
-/// leaves that journal behind, and the filesystem evidence decides what it
-/// means:
+/// leaves that journal behind, and the journal's phase plus the filesystem
+/// evidence decide what it means:
 ///
-/// * a pending publication marker survived startup recovery
+/// * phase `rolling_back`
+///   ([`JOURNAL_PHASE_ROLLING_BACK`]): the failed operation was putting its
+///   database changes back — the previous generation is authoritative, so
+///   the snapshot is restored regardless of the marker. Startup recovery
+///   has already retracted the files to that generation (see
+///   [`BookCoordinator::new_with_journal`]);
+/// * otherwise, a pending publication marker survived startup recovery
 ///   ([`BookCoordinator::recovery_saw_marker`]): the interrupted swap was
 ///   completed, so the live tree holds the new generation and the database
 ///   describes it — the journal is resolved;
-/// * no marker: no rename began, so the live tree is still the previous
-///   generation while the database is ahead of it — the snapshot is
-///   restored, putting the database back where the files are.
+/// * otherwise, no marker: no rename began, so the live tree is still the
+///   previous generation while the database is ahead of it — the snapshot
+///   is restored, putting the database back where the files are.
 ///
 /// A blocked recovery (a failed compensation, see the coordinator) leaves
 /// the journal untouched: commits are refused anyway, and the filesystem
@@ -1586,7 +1655,20 @@ pub fn reconcile_publication(db: &Database, coordinator: &BookCoordinator) {
         );
         return;
     }
-    let outcome = if coordinator.recovery_saw_marker() {
+    let phase = match db.publication_phase() {
+        Ok(phase) => phase,
+        Err(exc) => {
+            tracing::error!("could not read the publication journal's phase: {exc}");
+            return;
+        }
+    };
+    let outcome = if phase.as_deref() == Some(JOURNAL_PHASE_ROLLING_BACK) {
+        tracing::info!(
+            "reverting the '{op}' publication interrupted by the last run: \
+             its rollback was underway, so the previous generation is authoritative"
+        );
+        db.revert_publication()
+    } else if coordinator.recovery_saw_marker() {
         tracing::info!(
             "resolving the '{op}' publication interrupted by the last run: \
              the swap completed, so database and files agree"

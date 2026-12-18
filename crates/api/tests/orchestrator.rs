@@ -21,8 +21,8 @@ use paperflow_api::orchestrator::{
     reconcile_publication, Cleaner, DocumentError, Pipeline, PipelineError, Repairer,
     ReplaceTarget, WebFetcher,
 };
-use paperflow_api::site_coord::BookCoordinator;
-use paperflow_core::db::Database;
+use paperflow_api::site_coord::{BookCoordinator, Faults};
+use paperflow_core::db::{Database, JOURNAL_PHASE_ROLLING_BACK};
 use paperflow_core::models::{DigestKind, FetchedArticle, PaperMetadata, PaperRecord, WebRecord};
 use tempfile::TempDir;
 
@@ -2631,4 +2631,96 @@ fn a_blocked_recovery_leaves_the_journal_untouched() {
     // The sabotage and the marker survive for the next restart.
     assert!(static_dir.join(".publish.pending").exists());
     assert!(static_dir.join(".publish.old").is_file());
+}
+
+#[test]
+fn a_rollback_underway_is_retracted_never_cemented_as_published() {
+    // The F18 shape end to end: a commit fails *after* its swap ran and
+    // its compensation fails while restoring — the marker survives, the
+    // live tree is left holding the rejected generation while the
+    // pipeline's compensation rolls the database back. A restart that
+    // read the marker alone as "the swap completed" would resolve the
+    // journal and cement that torn state. The journal's rollback intent
+    // says the opposite: the files are retracted to the previous
+    // generation and the journal is reverted.
+    let h = paper_harness();
+    let first_pdf = build_pdf(
+        &["Keeper Paper", "first body text"],
+        Some("Keeper Paper"),
+        None,
+    );
+    let first = h.pipeline.process_paper(&first_pdf).unwrap();
+    let slug = first.paper.slug.clone();
+    let live_md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{slug}.md"));
+    assert!(live_md.is_file());
+
+    // The doomed publication: the commit is refused after the swap ran,
+    // and the compensation's restore rename is refused with it — the
+    // deterministic stand-ins for I/O failures no filesystem sabotage
+    // reaches (the sabotage moves away with the retired component).
+    h.pipeline.coordinator().set_faults(Faults {
+        fail_commit_after_swap: true,
+        fail_restore_rename: true,
+    });
+    let doomed_pdf = build_pdf(
+        &["Doomed Paper", "doomed body text"],
+        Some("Doomed Paper"),
+        None,
+    );
+    let err = h.pipeline.process_paper(&doomed_pdf).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The post-failure state: the journal is pending *with the rollback
+    // intent*, the marker survived, and the database is already back to
+    // the keeper alone (the in-process compensation rolled it back).
+    assert_eq!(
+        h.db.pending_publication().unwrap().as_deref(),
+        Some("publish_paper")
+    );
+    assert_eq!(
+        h.db.publication_phase().unwrap().as_deref(),
+        Some(JOURNAL_PHASE_ROLLING_BACK)
+    );
+    let papers = h.db.list_papers().unwrap();
+    assert_eq!(papers.len(), 1);
+    assert_eq!(papers[0].slug, slug);
+
+    // The restart: the phase is read before the coordinator recovers, so
+    // recovery retracts the files instead of finishing the swap …
+    let coordinator =
+        BookCoordinator::new_with_journal(&h.settings, Some(JOURNAL_PHASE_ROLLING_BACK)).unwrap();
+    assert!(!coordinator.publication_blocked());
+    // … and the reconciliation reverts the journal because the phase
+    // says so — the marker evidence only decides the `""` case.
+    reconcile_publication(&h.db, &coordinator);
+
+    // The live tree is the previous generation again: the keeper's file
+    // is back and the rejected generation left no trace.
+    assert!(live_md.is_file());
+    let papers_dir = h.settings.static_dir.join("src").join("papers");
+    let entries: Vec<String> = fs::read_dir(&papers_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![format!("{slug}.md")], "{entries:?}");
+    // The journal is cleared and the publication machinery is gone.
+    assert!(h.db.pending_publication().unwrap().is_none());
+    let static_dir = &h.settings.static_dir;
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(!static_dir.join(name).exists(), "{name} must be cleaned up");
+    }
+
+    // A further restart is a no-op: nothing is pending and nothing is
+    // retained, whatever the phase argument happens to say.
+    let coordinator =
+        BookCoordinator::new_with_journal(&h.settings, Some(JOURNAL_PHASE_ROLLING_BACK)).unwrap();
+    reconcile_publication(&h.db, &coordinator);
+    assert!(h.db.pending_publication().unwrap().is_none());
+    assert_eq!(h.db.list_papers().unwrap().len(), 1);
+    assert_work_clean(&h);
 }

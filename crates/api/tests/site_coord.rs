@@ -495,6 +495,69 @@ fn failed_recovery_retains_the_state_and_blocks_until_restart() {
 }
 
 #[test]
+fn a_retracted_publication_rolls_the_files_back_not_forward() {
+    // The F18 crash shape: a commit whose compensation died mid-restore.
+    // The marker survived and the live tree holds the *new* generation,
+    // while the journal records that the operation is rolling its database
+    // changes back. A restart must not read the marker as "finish the
+    // swap": the previous generation is authoritative, so the retained
+    // copies go back in place and the rejected generation is discarded.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    let publish_new = static_dir.join(".publish.new");
+    // Post-crash filesystem: live = new generation, `.publish.old` = the
+    // retained previous one, marker present, and the rejected generation's
+    // staged copy may or may not have been cleaned (simulate it left).
+    seed_part(static_dir, "src", "new-src");
+    seed_part(static_dir, "book", "new-book");
+    let publish_old = static_dir.join(".publish.old");
+    seed_part(&publish_old, "src", "old-src");
+    seed_part(&publish_old, "book", "old-book");
+    seed_part(&publish_new, "src", "rejected-src");
+    seed_part(&publish_new, "book", "rejected-book");
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+
+    let coord = BookCoordinator::new_with_journal(settings, Some("rolling_back")).unwrap();
+
+    assert!(!coord.publication_blocked());
+    // The retained previous generation is back where it belongs …
+    assert_eq!(marker_of(static_dir, "src"), "old-src");
+    assert_eq!(marker_of(static_dir, "book"), "old-book");
+    // … the rejected generation and every trace of the interrupted swap
+    // are gone.
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(!static_dir.join(name).exists(), "{name} must be cleaned up");
+    }
+}
+
+#[test]
+fn a_retraction_with_a_missing_component_blocks_instead_of_guessing() {
+    // A component is in neither place — not retired, not live: sabotage or
+    // corruption the retraction cannot reason about. Validation runs
+    // before any rename, so the retraction blocks without touching
+    // anything and keeps the whole state for the operator.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "new-src");
+    let publish_old = static_dir.join(".publish.old");
+    seed_part(&publish_old, "src", "old-src");
+    // book was never retired and is not live: nothing can restore it.
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+
+    let coord = BookCoordinator::new_with_journal(settings, Some("rolling_back")).unwrap();
+
+    assert!(coord.publication_blocked());
+    // Nothing was touched: the live src is untouched and every copy
+    // survives for the next restart.
+    assert_eq!(marker_of(static_dir, "src"), "new-src");
+    assert!(!static_dir.join("book").exists());
+    assert!(static_dir.join(".publish.pending").exists());
+    assert_eq!(marker_of(&publish_old, "src"), "old-src");
+}
+
+#[test]
 fn a_failed_commit_leaves_the_live_tree_untouched_and_no_machinery() {
     // Sabotage the staged tree after the build: the copy into the
     // publication area fails before anything live is touched, and the

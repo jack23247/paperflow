@@ -492,10 +492,13 @@ discarded) deterministically when the backend starts, and a failed recovery
 retains all copies and blocks publishing until a restart resolves it. A
 publication that mutates the database also journals a snapshot of the record
 tables before its first mutation, and startup reconciles the journal against
-the filesystem evidence before accepting any write: with the publication
-marker present the interrupted swap is completed and the journal resolved
-(database and files agree on the new generation); without it no swap began,
-so the journal's snapshot is restored and the database goes back to where the
+the filesystem evidence before accepting any write: with the journal's phase
+`rolling_back` — a failed operation is putting its database changes back — the
+retained previous generation is authoritative and the files are retracted to
+it, whatever the marker says; otherwise, with the publication marker present
+the interrupted swap is completed and the journal resolved (database and files
+agree on the new generation); and without a marker no swap began, so the
+journal's snapshot is restored and the database goes back to where the
 files are. A crash therefore cannot leave the records describing an
 item whose files never landed — but keep regular backups of the entire
 `storage` directory regardless. During a publish, a component is briefly

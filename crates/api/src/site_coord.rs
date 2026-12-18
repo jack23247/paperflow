@@ -22,6 +22,11 @@
 //!   succeeds, and a startup whose recovery fails blocks publication for
 //!   the same reason — losing the retained copy is always worse than a
 //!   paused pipeline;
+//! * when the caller's journal records a rollback intent (`rolling_back`),
+//!   a retained marker no longer means "finish the swap": the previous
+//!   generation is authoritative, so startup recovery retracts the files to
+//!   it instead — a retracted publication can never become the live one
+//!   (see [`paperflow_core::db::JOURNAL_PHASE_ROLLING_BACK`]);
 //! * builds run the in-process zero-JS site generator
 //!   ([`crate::sitegen::SiteGenerator`]), which emits every page with a
 //!   static `Hub` link back to `toc.html` — no subprocess, no JavaScript.
@@ -30,8 +35,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use paperflow_core::config::Settings;
+use paperflow_core::db::JOURNAL_PHASE_ROLLING_BACK;
 use thiserror::Error;
 
 use crate::ai::AiPanel;
@@ -79,6 +86,24 @@ const STAGE_SKIP: [&str; 5] = [
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct BuildError(pub String);
+
+/// Test-only fault injection for the commit's failure paths.
+///
+/// The audit's rollback-intent scenario needs a commit to fail *after* its
+/// swap ran, and the compensation to fail while restoring — no filesystem
+/// sabotage reaches that: retiring a component moves any planted trap away
+/// with it. These flags stand in for those I/O failures deterministically
+/// (env vars would be process-global under parallel tests). Default-off:
+/// production never sets them, and the checks are inert no-ops otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// Fail the commit right after the swap ran, so the compensation below
+    /// has a half-done swap to undo.
+    pub fail_commit_after_swap: bool,
+    /// Refuse the compensation's restore rename, as if the retained copy
+    /// could not be put back: publication blocks and everything is retained.
+    pub fail_restore_rename: bool,
+}
 
 impl BuildError {
     pub fn msg(message: impl Into<String>) -> Self {
@@ -163,6 +188,8 @@ pub struct BookCoordinator {
     /// reconciliation reads this to decide whether a journaled publication
     /// is resolved or reverted.
     recovery_saw_marker: AtomicBool,
+    /// Test-only fault injection; see [`Faults`]. Empty in production.
+    faults: Mutex<Faults>,
 }
 
 impl BookCoordinator {
@@ -170,6 +197,21 @@ impl BookCoordinator {
     /// previous process (spec: restart drops work) and resolves any
     /// publication the previous process left half-done.
     pub fn new(settings: &Settings) -> Result<Self, BuildError> {
+        Self::new_with_journal(settings, None)
+    }
+
+    /// [`BookCoordinator::new`] with the publication journal's phase, read
+    /// from the database before this call.
+    ///
+    /// The phase decides what a retained marker means: without a rollback
+    /// intent the interrupted swap is *finished* (the live tree holds the
+    /// new generation); with [`JOURNAL_PHASE_ROLLING_BACK`] the operation is
+    /// being retracted and the *previous* generation is authoritative, so
+    /// the files are rolled back to it instead.
+    pub fn new_with_journal(
+        settings: &Settings,
+        journal_phase: Option<&str>,
+    ) -> Result<Self, BuildError> {
         let work_root = settings.work_dir();
         fs::create_dir_all(&work_root)
             .map_err(|e| BuildError::msg(format!("could not create the work directory: {e}")))?;
@@ -178,10 +220,28 @@ impl BookCoordinator {
             work_root,
             publish_blocked: AtomicBool::new(false),
             recovery_saw_marker: AtomicBool::new(false),
+            faults: Mutex::new(Faults::default()),
         };
         coordinator.cleanup_orphans();
-        coordinator.recover_publication();
+        coordinator.recover_publication(journal_phase == Some(JOURNAL_PHASE_ROLLING_BACK));
         Ok(coordinator)
+    }
+
+    /// Set the test-only fault injection (see [`Faults`]).
+    #[doc(hidden)]
+    pub fn set_faults(&self, faults: Faults) {
+        let mut current = self
+            .faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = faults;
+    }
+
+    fn faults(&self) -> Faults {
+        *self
+            .faults
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn static_dir(&self) -> &Path {
@@ -380,6 +440,15 @@ impl BookCoordinator {
                 fs::rename(publish_new.join(part), &live)?;
             }
 
+            // Test seam (see [`Faults`]): a failure injected after the swap
+            // ran, so the compensation has a half-done swap to undo — the
+            // shape a real I/O failure at verify or confirm time leaves.
+            if self.faults().fail_commit_after_swap {
+                return Err(io::Error::other(
+                    "fault injection: the commit was refused after the swap",
+                ));
+            }
+
             // 4. Verify the swapped-in generation is actually in place
             //    before the backup goes: removing `.publish.old` while a
             //    component is missing would destroy the only copy of it.
@@ -409,12 +478,22 @@ impl BookCoordinator {
             // Compensate a half-done swap: put every component this commit
             // retired back in place, and clear the publication machinery.
             // The live tree then matches the database the caller rolls back.
+            let faults = self.faults();
             let mut unrestored: Vec<&str> = Vec::new();
             for &part in &retired {
                 let old_part = publish_old.join(part);
                 if old_part.exists() {
                     remove_any(&static_dir.join(part));
-                    if let Err(restore) = fs::rename(&old_part, static_dir.join(part)) {
+                    let restore = if faults.fail_restore_rename {
+                        // Test seam (see [`Faults`]): stand in for a rename
+                        // that failed — the retained copy cannot be put back.
+                        Some(io::Error::other(
+                            "fault injection: the restore rename was refused",
+                        ))
+                    } else {
+                        fs::rename(&old_part, static_dir.join(part)).err()
+                    };
+                    if let Some(restore) = restore {
                         tracing::error!(
                             "commit rollback could not restore {part} from the retained \
                              generation: {restore}; the retained copy stays on disk"
@@ -429,9 +508,16 @@ impl BookCoordinator {
             }
             // The staged copy of this generation is superseded either way:
             // the database rolls back to the old generation, so a leftover
-            // new copy must not be recoverable as "complete".
+            // new copy must not be recoverable as "complete". A removal that
+            // fails is reported, not swallowed: the survivor is debris the
+            // next recovery has to account for (audit F18).
             for part in GENERATION_PARTS {
-                remove_any(&publish_new.join(part));
+                if let Err(exc) = try_remove(&publish_new.join(part)) {
+                    tracing::warn!(
+                        "could not remove the superseded staged {part}: {exc}; it stays \
+                         on disk for the next recovery"
+                    );
+                }
             }
             if unrestored.is_empty() {
                 remove_any(&publish_old);
@@ -477,7 +563,13 @@ impl BookCoordinator {
     /// publication is blocked until then. A `.publish.old` without a marker
     /// has no provenance and is retained (with a warning) rather than
     /// silently discarded.
-    fn recover_publication(&self) {
+    ///
+    /// `rolling_back` is the journal's rollback intent (see
+    /// [`BookCoordinator::new_with_journal`]): with it, a retained marker
+    /// retracts the files to the previous generation instead of finishing
+    /// the swap — a publication whose database changes are being rolled
+    /// back can never become the live one.
+    fn recover_publication(&self, rolling_back: bool) {
         let static_dir = self.static_dir();
         let publish_new = static_dir.join(PUBLISH_NEW);
         let publish_old = static_dir.join(PUBLISH_OLD);
@@ -508,6 +600,59 @@ impl BookCoordinator {
                      inspect it before deleting it manually"
                 );
             }
+            return;
+        }
+
+        if rolling_back {
+            // The journal records that the operation is rolling its database
+            // changes back, so the *previous* generation is authoritative.
+            // The marker here means the swap began — or even finished —
+            // before the failure that triggered the rollback: retract it.
+            // Put every retained component back in place and discard the
+            // rejected generation's staged copy; never finish a swap whose
+            // publication is being taken back.
+            //
+            // Validate first, act second: a partial retraction is exactly
+            // the torn state this path exists to prevent, so any component
+            // that cannot be restored blocks before a single rename runs.
+            for part in GENERATION_PARTS {
+                let restorable = publish_old.join(part).exists() || static_dir.join(part).exists();
+                if !restorable {
+                    // Neither retired nor live: nothing can restore it.
+                    return self.block_publication(&format!(
+                        "publication recovery found {part} missing with no retained \
+                         copy to restore it for the retracted publication"
+                    ));
+                }
+            }
+            for part in GENERATION_PARTS {
+                let live = static_dir.join(part);
+                let old_part = publish_old.join(part);
+                if old_part.exists() {
+                    // Retired: whatever is live now (the new copy, or
+                    // nothing) gives way to the retained previous
+                    // generation. A removal that fails surfaces as the
+                    // rename failing on a non-empty directory.
+                    if live.exists() {
+                        remove_any(&live);
+                    }
+                    if let Err(exc) = fs::rename(&old_part, &live) {
+                        return self.block_publication(&format!(
+                            "publication recovery could not restore {part} for the \
+                             retracted publication: {exc}"
+                        ));
+                    }
+                }
+                // Never retired and still in place: already the previous
+                // generation.
+            }
+            // Every component is verified in place by the loops above, so
+            // the rejected generation may go. If a removal fails, the
+            // marker-less leftover is discarded by the next startup (the
+            // live tree is already correct either way).
+            remove_any(&publish_old);
+            remove_any(&publish_new);
+            remove_any(&pending);
             return;
         }
 
@@ -581,14 +726,18 @@ impl BookCoordinator {
 /// belongs) by removing whatever is there instead of failing on a type
 /// mismatch.
 fn remove_any(path: &Path) {
+    let _ = try_remove(path);
+}
+
+/// [`remove_any`] with the failure surfaced, for the places that must
+/// report a component they could not remove (audit F18) instead of
+/// swallowing it.
+fn try_remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => {
-            let _ = fs::remove_dir_all(path);
-        }
-        Ok(_) => {
-            let _ = fs::remove_file(path);
-        }
-        Err(_) => {}
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(exc) => Err(exc),
     }
 }
 

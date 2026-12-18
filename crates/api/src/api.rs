@@ -931,8 +931,19 @@ pub fn create_app(
 ) -> Result<Api, StartupError> {
     std::fs::create_dir_all(&settings.data_dir)?;
     let db = Arc::new(Database::open(&settings.data_dir.join("paperflow.db"))?);
+    // The journal's phase is read before the coordinator recovers: a
+    // rollback intent changes what a retained publication marker means —
+    // the files are retracted to the previous generation instead of the
+    // interrupted swap being finished (audit F18).
+    let journal_phase = match db.publication_phase() {
+        Ok(phase) => phase,
+        Err(exc) => {
+            tracing::error!("could not read the publication journal's phase: {exc}");
+            None
+        }
+    };
     // BookCoordinator::new also wipes stale work dirs (spec: restart drops work).
-    let coordinator = BookCoordinator::new(&settings)?;
+    let coordinator = BookCoordinator::new_with_journal(&settings, journal_phase.as_deref())?;
     // A publication the previous process left between the database and the
     // files is reconciled here — before any write is accepted (the initial
     // book build and the worker both come later).
