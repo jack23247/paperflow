@@ -30,6 +30,16 @@ async fn amain() -> Result<(), BotError> {
         );
         return park(&TokioSleeper).await;
     }
+    // Loud on purpose: with an empty allowlist, any Telegram user who finds
+    // the bot can command it — fine for a personal deployment, unsafe the
+    // moment the bot handle is discoverable.
+    if settings.allowed_user_ids.is_empty() && settings.allowed_usernames.is_empty() {
+        tracing::warn!(
+            "TELEGRAM_ALLOWED_USER_IDS is not set; ANY Telegram user who finds the \
+             bot can command it. Set an allowlist of stable user IDs in .env to \
+             restrict access."
+        );
+    }
     tracing::info!(
         "starting Paperflow Telegram bot (paperflow={}, reader={})",
         settings.paperflow_api_url,

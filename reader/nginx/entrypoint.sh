@@ -37,7 +37,18 @@ if [ -n "$user" ] && [ -n "$password" ]; then
     echo "reader: basic auth enabled for /manage.html and /api/ (user: $user)"
 else
     : > "$AUTH_DIR/auth.inc"
-    echo "reader: basic auth disabled (set MANAGE_USER and MANAGE_PASSWORD to enable)"
+    # Loud on purpose: an open management surface is the right default only
+    # on a trusted, isolated network, and that is exactly the assumption an
+    # operator exposing the reader is most likely to get wrong.
+    {
+        echo "reader: ================================================================"
+        echo "reader: WARNING: management is UNAUTHENTICATED."
+        echo "reader: /manage.html and the /api/ proxy accept anyone who can reach"
+        echo "reader: this port. Set MANAGE_USER and MANAGE_PASSWORD in .env to"
+        echo "reader: require HTTP basic auth; expose the reader only on a trusted"
+        echo "reader: network or behind HTTPS otherwise."
+        echo "reader: =============================================================="
+    } >&2
 fi
 
 # The user-agent gate for the vendored fonts. The list itself is a plain
