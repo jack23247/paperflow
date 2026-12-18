@@ -465,6 +465,15 @@ than leaving it invisible.
 
 Empty storage directories are seeded automatically on first boot.
 
+Every publish is crash-safe: the backend copies the complete generation
+(`src/` and `book/`) into a hidden staging area (`storage/static/.publish.new`),
+marks it complete, then swaps each tree into place with directory renames while
+the previous generation waits in `.publish.old`. The live tree is never emptied
+in place, and a crash between the renames is completed — or, for an unfinished
+copy, discarded — deterministically when the backend starts. The `.publish.*`
+entries are internal: they exist only for the moments of a publish, are never
+served, and can be ignored (or deleted while the stack is down).
+
 Two things in `storage/static` are owned by the image rather than by you, and
 are re-synced from it on every boot: `theme/` (the stylesheet and the vendored
 fonts) and `src/index.md`. Neither can be edited through the API, so an

@@ -170,7 +170,59 @@ fn stage_copies_tree_and_build_commits() {
         .join("papers")
         .join("new.html")
         .exists());
-    assert!(!settings.static_dir.join(".book.old").exists());
+    // A confirmed commit leaves no publication machinery behind.
+    for name in [
+        ".book.old",
+        ".publish.new",
+        ".publish.old",
+        ".publish.pending",
+    ] {
+        assert!(
+            !settings.static_dir.join(name).exists(),
+            "{name} must not survive a confirmed commit"
+        );
+    }
+}
+
+#[test]
+fn commit_replaces_stale_source_files() {
+    // The generation swap replaces the live src wholesale: a file that the
+    // staged tree no longer carries is gone after the commit, exactly as the
+    // old empty-then-copy mirror did it — without ever emptying the live
+    // tree in place.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let stale = settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join("stale.md");
+    fs::write(&stale, "# Stale\n").unwrap();
+
+    let coord = BookCoordinator::new(settings).unwrap();
+    let work = coord.stage().unwrap();
+    coord.build(&work, None).unwrap();
+    // The item is removed from the staged tree mid-operation, the way a
+    // delete pipeline does; the commit must not carry it into the live tree.
+    fs::remove_file(
+        work.join("static")
+            .join("src")
+            .join("papers")
+            .join("stale.md"),
+    )
+    .unwrap();
+    coord.commit(&work).unwrap();
+
+    assert!(
+        !settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join("stale.md")
+            .exists(),
+        "the committed generation must not carry stale files"
+    );
+    assert!(settings.static_dir.join("src").join("SUMMARY.md").is_file());
 }
 
 #[test]
@@ -238,6 +290,164 @@ fn cleanup_orphans_removes_stale_work_dirs() {
     fs::write(stale.join("junk.md"), "x").unwrap();
     let _coord = BookCoordinator::new(settings).unwrap();
     assert!(!stale.exists());
+}
+
+// --- Publication recovery -------------------------------------------------------------------
+
+/// Write a marker file into a fake generation part so tests can tell
+/// generations apart by content.
+fn seed_part(dir: &Path, part: &str, marker: &str) {
+    fs::create_dir_all(dir.join(part)).unwrap();
+    fs::write(dir.join(part).join("marker.txt"), marker).unwrap();
+}
+
+fn marker_of(static_dir: &Path, part: &str) -> String {
+    fs::read_to_string(static_dir.join(part).join("marker.txt")).unwrap()
+}
+
+#[test]
+fn recovery_completes_an_interrupted_swap() {
+    // The state a crash leaves after the marker but before (or during) the
+    // renames: the live tree holds the old generation, the complete new one
+    // waits in .publish.new. Startup must finish the swap, not discard it.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "old-src");
+    seed_part(static_dir, "book", "old-book");
+    let publish_new = static_dir.join(".publish.new");
+    seed_part(&publish_new, "src", "new-src");
+    seed_part(&publish_new, "book", "new-book");
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+
+    let _coord = BookCoordinator::new(settings).unwrap();
+
+    assert_eq!(marker_of(static_dir, "src"), "new-src");
+    assert_eq!(marker_of(static_dir, "book"), "new-book");
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(!static_dir.join(name).exists(), "{name} must be cleaned up");
+    }
+}
+
+#[test]
+fn recovery_finishes_a_half_done_component_swap() {
+    // A crash between the two renames of one component: src is already the
+    // new generation (its old copy sits in .publish.old), book has not been
+    // swapped yet. Recovery must complete the book swap and leave src alone.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "new-src");
+    let publish_old = static_dir.join(".publish.old");
+    seed_part(&publish_old, "src", "old-src");
+    let publish_new = static_dir.join(".publish.new");
+    seed_part(&publish_new, "book", "new-book");
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+
+    let _coord = BookCoordinator::new(settings).unwrap();
+
+    assert_eq!(marker_of(static_dir, "src"), "new-src");
+    assert_eq!(marker_of(static_dir, "book"), "new-book");
+    assert!(!static_dir.join(".publish.old").exists());
+    assert!(!static_dir.join(".publish.new").exists());
+    assert!(!static_dir.join(".publish.pending").exists());
+}
+
+#[test]
+fn recovery_restores_a_component_that_went_missing() {
+    // The defensive rule: a component missing from the live tree with no new
+    // copy staged is restored from the retained previous generation rather
+    // than left absent.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "book", "old-book");
+    let publish_old = static_dir.join(".publish.old");
+    seed_part(&publish_old, "src", "old-src");
+    let publish_new = static_dir.join(".publish.new");
+    seed_part(&publish_new, "book", "new-book");
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+    // src goes missing from the live tree entirely (the workdir fixture
+    // creates it, so take it out again).
+    fs::remove_dir_all(static_dir.join("src")).unwrap();
+
+    let _coord = BookCoordinator::new(settings).unwrap();
+
+    assert_eq!(marker_of(static_dir, "src"), "old-src");
+    assert_eq!(marker_of(static_dir, "book"), "new-book");
+    assert!(!static_dir.join(".publish.old").exists());
+}
+
+#[test]
+fn recovery_discards_an_unmarked_partial_copy() {
+    // No marker means the copy never finished, so no swap may have begun:
+    // the partial copy is discarded and the live tree is untouched.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "live-src");
+    seed_part(static_dir, "book", "live-book");
+    let publish_new = static_dir.join(".publish.new");
+    seed_part(&publish_new, "src", "partial-src");
+    // No .publish.pending marker.
+
+    let _coord = BookCoordinator::new(settings).unwrap();
+
+    assert_eq!(marker_of(static_dir, "src"), "live-src");
+    assert_eq!(marker_of(static_dir, "book"), "live-book");
+    assert!(!publish_new.exists());
+}
+
+#[test]
+fn recovery_removes_legacy_and_debris_state() {
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "live-src");
+    // A backup from a version before the generation protocol …
+    fs::create_dir_all(static_dir.join(".book.old")).unwrap();
+    fs::write(static_dir.join(".book.old").join("index.html"), "x").unwrap();
+    // … plus debris a crash could leave without a staged generation.
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+    fs::create_dir_all(static_dir.join(".publish.old")).unwrap();
+
+    let _coord = BookCoordinator::new(settings).unwrap();
+
+    assert!(!static_dir.join(".book.old").exists());
+    assert!(!static_dir.join(".publish.pending").exists());
+    assert!(!static_dir.join(".publish.old").exists());
+    assert_eq!(marker_of(static_dir, "src"), "live-src");
+}
+
+#[test]
+fn a_failed_commit_leaves_the_live_tree_untouched_and_no_machinery() {
+    // Sabotage the staged tree after the build: the copy into the
+    // publication area fails before anything live is touched, and the
+    // commit must report the failure with the live tree exactly as it was
+    // and no publication machinery left behind.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+
+    let coord = BookCoordinator::new(settings).unwrap();
+    let work = coord.stage().unwrap();
+    coord.build(&work, None).unwrap();
+    fs::remove_dir_all(work.join("static").join("src")).unwrap();
+
+    let err = coord.commit(&work).unwrap_err();
+    assert!(
+        err.0.contains("committing the book tree failed"),
+        "unexpected error: {}",
+        err.0
+    );
+    assert!(static_dir.join("src").join("SUMMARY.md").is_file());
+    assert!(!static_dir.join("book").exists());
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(
+            !static_dir.join(name).exists(),
+            "{name} must not survive a failed commit"
+        );
+    }
 }
 
 // --- TestSiteGenerator ----------------------------------------------------------------------

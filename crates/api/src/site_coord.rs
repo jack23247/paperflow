@@ -5,9 +5,17 @@
 //!
 //! * work happens in a scratch directory `<data>/work/<id>/static`;
 //! * the live tree is only touched at commit time;
-//! * a failed build or crash never corrupts the live tree or the served site;
-//! * the static site is swapped in via directory renames, so the reader is
-//!   never served a half-written `book/` directory;
+//! * a commit publishes a *generation* — the complete `src/` and `book/`
+//!   trees — staged under `static/.publish.new` on the destination
+//!   filesystem, then swapped in with directory renames while the previous
+//!   generation waits in `static/.publish.old`. The live tree is never
+//!   emptied in place, and the only step that may cross filesystems copies
+//!   into a directory nothing is served from;
+//! * a failed build, a failed commit or a crash never corrupts the live
+//!   tree: a failed commit compensates its own half-done swap, and a crash
+//!   between the renames is completed (or discarded) deterministically by
+//!   [`BookCoordinator::new`] at startup, so the reader is never served a
+//!   half-written `book/` directory nor left without one;
 //! * builds run the in-process zero-JS site generator
 //!   ([`crate::sitegen::SiteGenerator`]), which emits every page with a
 //!   static `Hub` link back to `toc.html` — no subprocess, no JavaScript.
@@ -28,6 +36,37 @@ pub const DOCUMENTS_START: &str = "<!-- managed:documents:start -->";
 pub const DOCUMENTS_END: &str = "<!-- managed:documents:end -->";
 pub const WEB_START: &str = "<!-- managed:web:start -->";
 pub const WEB_END: &str = "<!-- managed:web:end -->";
+
+// --- Publication layout ---------------------------------------------------------------
+//
+// Hidden areas under the static directory that make commits crash-safe.
+// Nothing here is ever served: the reader's root is `book/`, and the
+// dot-prefixed names are excluded from staging copies.
+
+/// The staged copy of the generation about to be published.
+const PUBLISH_NEW: &str = ".publish.new";
+/// The previous generation, retained until the swap is confirmed.
+const PUBLISH_OLD: &str = ".publish.old";
+/// The marker proving `.publish.new` holds a complete generation and a swap
+/// may be half-done. Its presence is what makes startup recovery finish
+/// rather than discard an interrupted publication.
+const PUBLISH_PENDING: &str = ".publish.pending";
+/// The legacy backup name kept by versions before this protocol; cleaned up
+/// on startup so upgraded volumes converge on the new layout.
+const LEGACY_OLD_BOOK: &str = ".book.old";
+
+/// The trees that make up one generation, in swap order.
+const GENERATION_PARTS: [&str; 2] = ["src", "book"];
+
+/// Top-level names a staging copy must not carry: build outputs and the
+/// publication machinery itself.
+const STAGE_SKIP: [&str; 5] = [
+    "book",
+    LEGACY_OLD_BOOK,
+    PUBLISH_NEW,
+    PUBLISH_OLD,
+    PUBLISH_PENDING,
+];
 
 /// Raised when site generation or the commit fails; the live tree is untouched.
 #[derive(Debug, Error)]
@@ -108,7 +147,8 @@ pub struct BookCoordinator {
 
 impl BookCoordinator {
     /// Prepare the coordinator; also wipes stale work dirs left over from a
-    /// previous process (spec: restart drops work).
+    /// previous process (spec: restart drops work) and resolves any
+    /// publication the previous process left half-done.
     pub fn new(settings: &Settings) -> Result<Self, BuildError> {
         let work_root = settings.work_dir();
         fs::create_dir_all(&work_root)
@@ -118,6 +158,7 @@ impl BookCoordinator {
             work_root,
         };
         coordinator.cleanup_orphans();
+        coordinator.recover_publication();
         Ok(coordinator)
     }
 
@@ -140,7 +181,7 @@ impl BookCoordinator {
         let staged = work.join("static");
         let result = (|| -> io::Result<()> {
             if self.static_dir().is_dir() {
-                copy_tree_filtered(self.static_dir(), &staged, &["book", ".book.old"])?;
+                copy_tree_filtered(self.static_dir(), &staged, &STAGE_SKIP)?;
             } else {
                 fs::create_dir_all(&staged)?;
             }
@@ -201,70 +242,192 @@ impl BookCoordinator {
         ))
     }
 
-    /// Replace the live source tree and atomically swap in the new book.
+    /// Publish a staged generation: stage it on the destination filesystem,
+    /// then swap it in with directory renames.
+    ///
+    /// The live tree is never modified in place. The complete generation
+    /// (`src/` + `book/`) first lands in `.publish.new/` — the only step
+    /// that may cross filesystems, into a directory nothing is served from —
+    /// then a marker proves the copy is complete, then each component is
+    /// swapped with two renames while the previous generation waits in
+    /// `.publish.old/`. A crash at any point leaves either the old
+    /// generation, the new one, or a state [`BookCoordinator::new`]
+    /// completes deterministically at startup; a failure inside this
+    /// function compensates its own half-done swap so the live tree matches
+    /// the database the caller is about to roll back.
     pub fn commit(&self, work: &Path) -> Result<(), BuildError> {
-        let staged_src = work.join("static").join("src");
-        let staged_book = work.join("static").join("book");
-        let live_src = self.static_dir().join("src");
-        let live_book = self.static_dir().join("book");
-        let old_book = self.static_dir().join(".book.old");
+        let staged = work.join("static");
+        let staged_src = staged.join("src");
+        let staged_book = staged.join("book");
 
         if !staged_book.is_dir() {
             return Err(BuildError::msg("staged build produced no book directory"));
         }
 
-        // 1. Mirror the staged source tree into the live tree.
-        // 2. Swap the built site in one rename, keeping the serving window
-        //    safe.
-        let result = (|| -> io::Result<()> {
-            if live_src.is_dir() {
-                for child in fs::read_dir(&live_src)? {
-                    let child = child?.path();
-                    if child.is_dir() {
-                        let _ = fs::remove_dir_all(&child);
-                    } else {
-                        match fs::remove_file(&child) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-            } else {
-                fs::create_dir_all(&live_src)?;
-            }
-            copy_tree(&staged_src, &live_src)?;
+        let static_dir = self.static_dir();
+        let publish_new = static_dir.join(PUBLISH_NEW);
+        let publish_old = static_dir.join(PUBLISH_OLD);
+        let pending = static_dir.join(PUBLISH_PENDING);
 
-            if old_book.exists() {
-                fs::remove_dir_all(&old_book)?;
+        let result = (|| -> io::Result<()> {
+            // Recovery owns leftover publication state at startup, but a
+            // commit must never build on top of it.
+            remove_any(&publish_new);
+            remove_any(&publish_old);
+            remove_any(&pending);
+
+            // 1. The complete generation, on the destination filesystem.
+            fs::create_dir_all(&publish_new)?;
+            copy_tree(&staged_src, &publish_new.join("src"))?;
+            copy_tree(&staged_book, &publish_new.join("book"))?;
+
+            // 2. The marker: from here a crash means an interrupted swap,
+            //    which startup recovery finishes rather than discards.
+            fs::write(
+                &pending,
+                format!("{}\n", paperflow_core::timeutil::utc_now_iso()),
+            )?;
+
+            // 3. Swap each component: live out to `.publish.old`, the new
+            //    copy in. The old generation stays on disk until step 4
+            //    confirms the publication.
+            for part in GENERATION_PARTS {
+                let live = static_dir.join(part);
+                if live.exists() {
+                    fs::create_dir_all(&publish_old)?;
+                    fs::rename(&live, publish_old.join(part))?;
+                }
+                fs::rename(publish_new.join(part), &live)?;
             }
-            if live_book.exists() {
-                fs::rename(&live_book, &old_book)?;
-            }
-            move_dir(&staged_book, &live_book)?;
-            let _ = fs::remove_dir_all(&old_book);
+
+            // 4. Publication confirmed: the previous generation may go. The
+            //    cleanup is best effort — leftovers are harmless and
+            //    recovered at startup.
+            remove_any(&publish_old);
+            remove_any(&publish_new);
+            remove_any(&pending);
             Ok(())
         })();
-        // A commit failure must surface as a BuildError (the caller rolls the
-        // DB change back), not as a raw 500.
-        result.map_err(|exc| BuildError::msg(format!("committing the book tree failed: {exc}")))?;
+        if let Err(exc) = result {
+            // Compensate a half-done swap: put every component whose old
+            // generation is still retained back in place, and clear the
+            // publication machinery. The live tree then matches the
+            // database the caller rolls back.
+            for part in GENERATION_PARTS {
+                let old_part = publish_old.join(part);
+                if old_part.exists() {
+                    remove_any(&static_dir.join(part));
+                    let _ = fs::rename(&old_part, static_dir.join(part));
+                }
+                remove_any(&publish_new.join(part));
+            }
+            remove_any(&publish_old);
+            remove_any(&publish_new);
+            remove_any(&pending);
+            // A commit failure must surface as a BuildError (the caller rolls
+            // the DB change back), not as a raw 500.
+            return Err(BuildError::msg(format!(
+                "committing the book tree failed: {exc}"
+            )));
+        }
         tracing::info!("book tree committed from {}", work.display());
         Ok(())
+    }
+
+    /// Complete or discard a publication the previous process left
+    /// half-done.
+    ///
+    /// The marker proves `.publish.new` holds a complete generation, so an
+    /// interrupted swap is *finished*: each component whose new copy is
+    /// still staged is swapped into place, and a component that went missing
+    /// entirely is restored from the retained previous generation rather
+    /// than left absent. A marker-less `.publish.new` is a partial copy
+    /// whose swap never began and is discarded; the live tree is untouched
+    /// either way. A `.book.old` from a version before this protocol is
+    /// cleaned up so upgraded volumes converge on the new layout.
+    fn recover_publication(&self) {
+        let static_dir = self.static_dir();
+        let publish_new = static_dir.join(PUBLISH_NEW);
+        let publish_old = static_dir.join(PUBLISH_OLD);
+        let pending = static_dir.join(PUBLISH_PENDING);
+
+        remove_any(&static_dir.join(LEGACY_OLD_BOOK));
+
+        if !publish_new.exists() {
+            // Nothing staged: a leftover marker or old dir is debris.
+            remove_any(&pending);
+            remove_any(&publish_old);
+            return;
+        }
+        if !pending.exists() {
+            // An incomplete copy: the swap never began.
+            if let Err(exc) = fs::remove_dir_all(&publish_new) {
+                tracing::warn!("could not discard the incomplete publication: {exc}");
+            }
+            remove_any(&publish_old);
+            return;
+        }
+
+        // A complete generation with a swap that may be half-done: finish it.
+        for part in GENERATION_PARTS {
+            let live = static_dir.join(part);
+            let new_part = publish_new.join(part);
+            let old_part = publish_old.join(part);
+            if new_part.exists() {
+                if live.exists() {
+                    if let Err(exc) =
+                        fs::create_dir_all(&publish_old).and_then(|_| fs::rename(&live, &old_part))
+                    {
+                        tracing::warn!("publication recovery could not retire {part}: {exc}");
+                        continue;
+                    }
+                }
+                if let Err(exc) = fs::rename(&new_part, &live) {
+                    tracing::warn!("publication recovery could not publish {part}: {exc}");
+                }
+            } else if !live.exists() && old_part.exists() {
+                // Defensive: the component went missing mid-swap with no new
+                // copy staged. Serve the retained previous generation rather
+                // than nothing.
+                if let Err(exc) = fs::rename(&old_part, &live) {
+                    tracing::warn!("publication recovery could not restore {part}: {exc}");
+                }
+            }
+        }
+        remove_any(&publish_old);
+        remove_any(&publish_new);
+        remove_any(&pending);
+    }
+}
+
+/// Remove a path whether it is a directory, a file or absent. The
+/// publication machinery tolerates sabotage (a file where a directory
+/// belongs) by removing whatever is there instead of failing on a type
+/// mismatch.
+fn remove_any(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
     }
 }
 
 /// Recursive directory copy (like `shutil.copytree(dirs_exist_ok=True)`),
-/// optionally skipping top-level directory names.
+/// optionally skipping top-level names (files and directories alike).
 fn copy_tree_filtered(src: &Path, dst: &Path, skip_top: &[&str]) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
+        if skip_top.contains(&name.to_string_lossy().as_ref()) {
+            continue;
+        }
         let target = dst.join(&name);
         if entry.path().is_dir() {
-            if skip_top.contains(&name.to_string_lossy().as_ref()) {
-                continue;
-            }
             copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), &target)?;
@@ -275,20 +438,6 @@ fn copy_tree_filtered(src: &Path, dst: &Path, skip_top: &[&str]) -> io::Result<(
 
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     copy_tree_filtered(src, dst, &[])
-}
-
-/// Move a directory: rename when possible, copy + delete across filesystems
-/// (like `shutil.move`).
-fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            // EXDEV: cross-device link — fall back to copy + delete.
-            copy_tree(from, to)?;
-            fs::remove_dir_all(from)
-        }
-        Err(e) => Err(e),
-    }
 }
 
 #[cfg(test)]

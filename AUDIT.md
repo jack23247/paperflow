@@ -6,50 +6,13 @@ Reviewed [jack23247/paperflow](https://github.com/jack23247/paperflow/tree/main)
 
 This was a static source review focused on ingestion, persistence, background processing, deployment configuration and relevant tests. Git access failed due to a certificate error, so I inspected the source through GitHub. I couldn't run the test suite or dependency scanners.
 
-> **Update (2026-12-18).** F02, F03, F04, F06 and F08 have been fixed and were removed from this document; their IDs are retired, not reused. F07 is partially addressed (startup warnings only). What remains: F01, F05 and the residual half of F07.
+> **Update (2026-12-18).** F01, F02, F03, F04, F05, F06 and F08 have been fixed and were removed from this document; their IDs are retired, not reused. F07 is partially addressed (startup warnings only). What remains: the residual half of F07.
 
 ## 1. Findings
 
 | ID | Severity | Finding |
 |---|---|---|
-| F01 | 🔴 High | Non-atomic filesystem publication can destroy existing content |
-| F05 | 🟠 Medium | Cross-filesystem publication can expose incomplete output |
 | F07 | 🟠 Medium | Default deployment permits unauthenticated management (partially addressed) |
-
-### F01 — Filesystem publication is not atomic
-
-[site_coord.rs, lines 205–252](https://github.com/jack23247/paperflow/blob/a7dc9fc/crates/api/src/site_coord.rs#L205-L252)
-
-`SiteCoordinator::commit()` performs these operations in sequence.
-
-1. Removes the existing live Markdown sources.
-2. Copies the staged sources into the live directory.
-3. Renames the existing book to `.book.old`.
-4. Moves the newly generated book into place.
-5. Removes the backup.
-
-A disk-full condition, permissions error or process termination during this sequence can leave the library partially deleted.
-
-The database rollback performed by the caller cannot restore the removed Markdown files. This is especially serious because Paperflow deliberately discards original PDFs.
-
-**Recommended fix**
-
-- Build complete, immutable generations on the destination filesystem.
-- Atomically switch a `current` reference to the completed generation.
-- Retain the previous generation until successful publication is confirmed.
-- Implement startup recovery for interrupted commits.
-
-### F05 — Cross-filesystem fallback exposes partial builds
-
-[site_coord.rs, lines 282–294](https://github.com/jack23247/paperflow/blob/a7dc9fc/crates/api/src/site_coord.rs#L282-L294)
-
-When a rename fails with `EXDEV`, `move_dir()` falls back to copying the generated book directly into its serving directory.
-
-Paperflow uses separate data and static storage mounts, making this path particularly relevant to deployment.
-
-During copying, nginx can encounter incomplete output. A failed copy can leave that incomplete output in place.
-
-**Recommended fix:** Copy into a temporary sibling directory on the destination filesystem, validate it, and only then switch publication.
 
 ### F07 — Management is open by default
 
@@ -87,24 +50,17 @@ The project has a coherent purpose. I would retain its architecture and avoid a 
 
 The repository already has meaningful tests in [orchestrator.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/orchestrator.rs), [api_contract.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/api_contract.rs) and [site_coord.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/site_coord.rs).
 
-The most valuable additions would be failure-injection tests at persistence boundaries.
-
-| Test case | Expected invariant |
-|---|---|
-| Disk fills during source publication | Previous library remains intact |
-| Process terminates during book swap | Restart restores a complete generation |
-| Publication crosses filesystem boundaries | Reader never serves partial output |
-
-(The staging-retry, worker-claim-race, queue-capacity and replacement-failure
-cases from the original list are covered by the fixes to F03, F04, F06 and
-F02 and have regression tests in the repository.)
+The failure-injection cases from the original list are all covered now: the
+staging-retry, worker-claim-race, queue-capacity and replacement-failure cases
+by the fixes to F03, F04, F06 and F02, and the publication cases (disk-full or
+termination during publication, cross-filesystem publication) by the
+generation-based commit and its startup-recovery tests. What is still worth
+adding is a broader harness for the remaining persistence boundaries.
 
 ## 4. Recommended remediation order
 
 | Priority | Work | Effort |
 |---|---|---|
-| P0 | Implement crash-safe filesystem publication | Large |
-| P1 | Add failure-injection integration tests | Medium |
 | P1 | Harden deployment defaults (residual half of F07) | Small |
 | P2 | Add database/filesystem reconciliation | Medium |
 
