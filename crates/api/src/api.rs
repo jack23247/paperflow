@@ -2392,6 +2392,7 @@ mod tests {
             api_host: "127.0.0.1".to_string(),
             api_port: 8000,
             max_upload_mb: 50,
+            ingest_job_retention_days: 7,
             reader_url: "http://reader:8080".to_string(),
             converter_url: "http://converter:8000".to_string(),
         }

@@ -50,6 +50,10 @@ pub struct Settings {
     pub api_host: String,
     pub api_port: u16,
     pub max_upload_mb: u64,
+    /// How long terminal (done/failed/abandoned) ingest jobs are kept before
+    /// pruning. A pruned job's status page answers 404; active jobs are never
+    /// candidates.
+    pub ingest_job_retention_days: u64,
     /// Base URL of the reader's static site, as reachable from the operator's
     /// browser (builds the absolute 303 redirect target).
     pub reader_url: String,
@@ -114,6 +118,7 @@ impl Settings {
             api_host: env_string("API_HOST", "0.0.0.0"),
             api_port: env_u16("API_PORT", 8000)?,
             max_upload_mb: env_int("MAX_UPLOAD_MB", 50)?,
+            ingest_job_retention_days: env_int("INGEST_JOB_RETENTION_DAYS", 7)?,
             reader_url: env_string("READER_URL", "http://localhost:8080"),
             converter_url: env_string("CONVERTER_URL", "http://127.0.0.1:8001"),
         };
@@ -223,6 +228,7 @@ mod tests {
         "API_HOST",
         "API_PORT",
         "MAX_UPLOAD_MB",
+        "INGEST_JOB_RETENTION_DAYS",
         "READER_URL",
         "CONVERTER_URL",
     ];
@@ -244,6 +250,7 @@ mod tests {
         assert_eq!(s.api_host, "0.0.0.0");
         assert_eq!(s.api_port, 8000);
         assert_eq!(s.max_upload_mb, 50);
+        assert_eq!(s.ingest_job_retention_days, 7);
         assert_eq!(s.reader_url, "http://localhost:8080");
         assert_eq!(s.converter_url, "http://127.0.0.1:8001");
         assert_eq!(s.data_dir, std::env::current_dir().unwrap().join("data"));
@@ -264,6 +271,7 @@ mod tests {
                 ("SITE_TITLE", "My Library"),
                 ("API_PORT", "9000"),
                 ("MAX_UPLOAD_MB", "10"),
+                ("INGEST_JOB_RETENTION_DAYS", "30"),
                 ("OPENAI_BASE_URL", "http://llm:1234"),
                 ("ENABLE_SUMMARIZATION", "false"),
                 ("CONVERTER_URL", "http://converter:8000"),
@@ -273,6 +281,7 @@ mod tests {
                 assert_eq!(s.site_title, "My Library");
                 assert_eq!(s.api_port, 9000);
                 assert_eq!(s.max_upload_mb, 10);
+                assert_eq!(s.ingest_job_retention_days, 30);
                 assert_eq!(s.converter_url, "http://converter:8000");
                 // An explicit flag wins over the auto rule (base URL set)...
                 assert_eq!(s.enable_summarization, Some(false));

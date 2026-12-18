@@ -95,9 +95,12 @@ bar.
 
 A queued upload's bytes are held in memory and are not durable: a restart marks
 anything still open as abandoned rather than leaving its status page refreshing
-for an answer that can never come. Re-uploading bytes that are already stored is
-still answered inline, before the upload is queued, because the digest is known
-without doing any work.
+for an answer that can never come. Finished jobs are history: done, failed and
+abandoned records are pruned after `INGEST_JOB_RETENTION_DAYS` (default 7), at
+startup and after each job completes, and a pruned job's status page then
+answers 404. Jobs still queued or running are never pruned. Re-uploading bytes
+that are already stored is still answered inline, before the upload is queued,
+because the digest is known without doing any work.
 
 A duplicate can be overwritten from that page. A browser will not repopulate a
 file input, so the rejected upload's bytes are held in memory for half an hour
@@ -427,6 +430,7 @@ See `.env.example` for the full annotated list.
 | `ENABLE_META_REPAIR` | empty (auto) | `true`/`false`; asks the model to fill weak metadata. Initial value only |
 | `BACKEND_PORT` / `READER_PORT` | `8000` / `8080` | Host ports; the backend binds to `127.0.0.1` only, the reader is the only published port |
 | `MAX_UPLOAD_MB` | `50` | Paper and document upload limit |
+| `INGEST_JOB_RETENTION_DAYS` | `7` | How long finished ingestion jobs are kept before pruning; a pruned job's status page answers 404 |
 | `TELEGRAM_BOT_TOKEN` | empty | Bot token; empty disables bot |
 | `TELEGRAM_ALLOWED_USER_IDS` | empty | Comma-separated IDs or case-insensitive `@usernames`; empty allows anyone. Prefer stable IDs |
 | `PAPERFLOW_API_URL` | `http://127.0.0.1:8000` | Backend URL for bot; Compose uses `http://backend:8000` |

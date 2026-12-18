@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use paperflow_core::db::Database;
 use paperflow_core::models::IngestJob;
-use paperflow_core::timeutil::utc_now_iso;
+use paperflow_core::timeutil::{utc_cutoff_iso, utc_now_iso};
 
 use crate::orchestrator::{Pipeline, PipelineError, ReplaceTarget};
 
@@ -157,6 +157,7 @@ pub fn spawn_worker(
     pipeline: Arc<Pipeline>,
     db: Arc<Database>,
     queue: Arc<IngestQueue>,
+    retention_days: u64,
 ) -> WorkerHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let task_stop = Arc::clone(&stop);
@@ -173,7 +174,7 @@ pub fn spawn_worker(
                     let queue = Arc::clone(&queue);
                     let job_id = job.id;
                     if let Err(exc) = tokio::task::spawn_blocking(move || {
-                        process_claimed(&pipeline, &db, &queue, job)
+                        process_claimed(&pipeline, &db, &queue, job, retention_days)
                     })
                     .await
                     {
@@ -197,10 +198,15 @@ pub fn spawn_worker(
 /// one, and a paper is only recorded as stored once its job has actually run,
 /// so they drive the queue themselves rather than racing a worker that was
 /// never started.
-pub fn drain_pending(pipeline: &Pipeline, db: &Database, queue: &IngestQueue) -> usize {
+pub fn drain_pending(
+    pipeline: &Pipeline,
+    db: &Database,
+    queue: &IngestQueue,
+    retention_days: u64,
+) -> usize {
     let mut ran = 0;
     while let Ok(Some(job)) = db.claim_ingest_job(&utc_now_iso()) {
-        process_claimed(pipeline, db, queue, job);
+        process_claimed(pipeline, db, queue, job, retention_days);
         ran += 1;
     }
     ran
@@ -211,7 +217,13 @@ pub fn drain_pending(pipeline: &Pipeline, db: &Database, queue: &IngestQueue) ->
 /// Synchronous throughout: the pipeline blocks and holds its own lock for the
 /// whole run, so the worker wraps this in `spawn_blocking` and [`drain_pending`]
 /// calls it directly.
-fn process_claimed(pipeline: &Pipeline, db: &Database, queue: &IngestQueue, job: IngestJob) {
+fn process_claimed(
+    pipeline: &Pipeline,
+    db: &Database,
+    queue: &IngestQueue,
+    job: IngestJob,
+    retention_days: u64,
+) {
     let Some(queued) = queue.take(job.id) else {
         // The row survived a restart the bytes did not. `abandon_open_ingest_jobs`
         // normally catches this at startup; this is the race it cannot.
@@ -222,6 +234,7 @@ fn process_claimed(pipeline: &Pipeline, db: &Database, queue: &IngestQueue, job:
             "",
             "the uploaded bytes were lost",
         );
+        prune_terminal(db, retention_days);
         return;
     };
     let Queued { bytes, replace } = queued;
@@ -244,6 +257,21 @@ fn process_claimed(pipeline: &Pipeline, db: &Database, queue: &IngestQueue, job:
             "could not record the outcome of ingest job {}: {exc}",
             job.id
         );
+    }
+    // Keep the table bounded while the process runs: pruning after each job
+    // costs one small DELETE, and the startup prune covers the backlog.
+    prune_terminal(db, retention_days);
+}
+
+/// Delete terminal (done/failed/abandoned) ingest jobs older than the
+/// retention window. Best-effort housekeeping: a failure is logged and never
+/// fatal, and active jobs are never candidates.
+pub fn prune_terminal(db: &Database, retention_days: u64) {
+    let cutoff = utc_cutoff_iso(retention_days);
+    match db.prune_terminal_ingest_jobs(&cutoff) {
+        Ok(0) => {}
+        Ok(count) => tracing::debug!("pruned {count} terminal ingest job(s)"),
+        Err(exc) => tracing::warn!("could not prune terminal ingest jobs: {exc}"),
     }
 }
 

@@ -89,6 +89,8 @@ The reviewed [job lifecycle](https://github.com/jack23247/paperflow/blob/c818c74
 
 **Recommendation.** Choose a configurable retention window or count limit for terminal jobs. Test that pruning preserves active jobs and recent status pages.
 
+**Fixed.** Terminal jobs (`done`/`failed`/`abandoned`) are pruned after a configurable retention window (`INGEST_JOB_RETENTION_DAYS`, default 7 days), pruned at startup — clearing any backlog a long-stopped volume accumulated — and after every job completes, so a running instance stays bounded too. Active jobs (`preparing`/`queued`/`running`) are never candidates, and a pruned job's status page answers 404, which the existing handler already served. Tests cover the semantics at the database level (recent and active jobs survive, old terminal rows of every status go, pruning is idempotent) and at the contract level (an old job is pruned when the next job completes and its status page then 404s while the recent job's page still renders).
+
 ### F15 — The README overstates publication guarantees
 
 The [persistence section](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/README.md#persistence-and-maintenance) describes every publish as crash-safe. F09 and F10 limit that guarantee.

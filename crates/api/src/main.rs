@@ -28,6 +28,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("could not close out ingest jobs left open by the last run: {exc}");
     }
 
+    // Terminal jobs are history: a status page is read once, shortly after
+    // the job finishes. Pruning the backlog here keeps a long-stopped
+    // volume's table bounded; the worker prunes after each job to hold the
+    // line while the process runs.
+    ingest_jobs::prune_terminal(&api.db, settings.ingest_job_retention_days);
+
     tracing::info!(
         "Starting API on {}:{} (data={} static={} tz={})",
         settings.api_host,
@@ -47,7 +53,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Queued uploads run here rather than inside the request that started them,
     // which is what lets the upload form answer straight away.
-    let worker = ingest_jobs::spawn_worker(api.pipeline.clone(), api.db.clone(), api.queue.clone());
+    let worker = ingest_jobs::spawn_worker(
+        api.pipeline.clone(),
+        api.db.clone(),
+        api.queue.clone(),
+        settings.ingest_job_retention_days,
+    );
 
     let addr = format!("{}:{}", settings.api_host, settings.api_port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

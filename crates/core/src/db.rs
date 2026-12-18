@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS ai_settings (
 -- outcome. The uploaded bytes are held in memory and are not durable, so a job
 -- left open across a restart is marked abandoned rather than left refreshing
 -- forever. Existing volumes gain the table on next open. No extra index: the
--- queue is drained in id order and the table stays small.
+-- queue is drained in id order, and terminal rows are pruned after a
+-- retention window, so the table stays small.
 CREATE TABLE IF NOT EXISTS ingest_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -608,6 +609,23 @@ impl Database {
             params![finished_at, message],
         )?)
     }
+
+    /// Delete terminal jobs finished before `cutoff` (an ISO timestamp),
+    /// returning how many went.
+    ///
+    /// A job's outcome is read once, shortly after it finishes, so keeping
+    /// every finished job forever would grow the table without bound. Only
+    /// terminal rows are candidates: `preparing`, `queued` and `running`
+    /// jobs — the ones a browser may still be waiting on — are never
+    /// touched. Every terminal writer stamps `finished_at`, so no ambiguous
+    /// row exists.
+    pub fn prune_terminal_ingest_jobs(&self, cutoff: &str) -> Result<usize> {
+        Ok(self.lock().execute(
+            "DELETE FROM ingest_jobs WHERE status IN ('done', 'failed', 'abandoned') \
+             AND finished_at < ?1",
+            params![cutoff],
+        )?)
+    }
 }
 
 const INGEST_JOB_COLUMNS: &str =
@@ -832,5 +850,66 @@ mod tests {
         }
         // Abandoning twice changes nothing, so a restart is idempotent.
         assert_eq!(db.abandon_open_ingest_jobs("t3", "gone").unwrap(), 0);
+    }
+
+    #[test]
+    fn pruning_drops_only_terminal_jobs_finished_before_the_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+
+        // Two terminal jobs finished years before the cutoff...
+        let old_done = db.insert_ingest_job("paper", "t0").unwrap();
+        db.finish_ingest_job(old_done, "done", "2020-01-01T00:00:00Z", "some-paper", "")
+            .unwrap();
+        let old_failed = db.insert_ingest_job("paper", "t0").unwrap();
+        db.finish_ingest_job(old_failed, "failed", "2020-01-02T00:00:00Z", "", "nope")
+            .unwrap();
+        // ...two jobs abandoned years ago (one `preparing`, one `queued`)...
+        let preparing = db.insert_ingest_job("paper", "t0").unwrap();
+        let queued = db.insert_ingest_job("paper", "t0").unwrap();
+        db.mark_ingest_job_queued(queued).unwrap();
+        db.abandon_open_ingest_jobs("2020-01-03T00:00:00Z", "gone")
+            .unwrap();
+        // ...one terminal job finished after the cutoff...
+        let recent = db.insert_ingest_job("paper", "t0").unwrap();
+        db.finish_ingest_job(recent, "done", "2026-12-09T00:00:00Z", "recent-paper", "")
+            .unwrap();
+        // ...and the active statuses a browser may still be waiting on.
+        let running = db.insert_ingest_job("paper", "t0").unwrap();
+        let still_queued = db.insert_ingest_job("paper", "t0").unwrap();
+        db.mark_ingest_job_queued(running).unwrap();
+        db.mark_ingest_job_queued(still_queued).unwrap();
+        db.claim_ingest_job("2026-12-10T00:00:00Z")
+            .unwrap()
+            .unwrap();
+
+        let pruned = db
+            .prune_terminal_ingest_jobs("2026-12-08T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            pruned, 4,
+            "the two old terminal jobs and both abandoned rows"
+        );
+        for id in [old_done, old_failed, preparing, queued] {
+            assert!(
+                db.ingest_job(id).unwrap().is_none(),
+                "job {id} should be pruned"
+            );
+        }
+        assert!(
+            db.ingest_job(recent).unwrap().is_some(),
+            "a recent job stays"
+        );
+        assert_eq!(db.ingest_job(running).unwrap().unwrap().status, "running");
+        assert_eq!(
+            db.ingest_job(still_queued).unwrap().unwrap().status,
+            "queued"
+        );
+        // Pruning again changes nothing: it is safe to repeat.
+        assert_eq!(
+            db.prune_terminal_ingest_jobs("2026-12-08T00:00:00Z")
+                .unwrap(),
+            0
+        );
     }
 }

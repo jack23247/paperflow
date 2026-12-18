@@ -78,7 +78,14 @@ fn setup_with(
 /// the upload still ran inside the request, which is what these assertions are
 /// about — the queueing itself is covered separately.
 fn drain(api: &Api) -> usize {
-    paperflow_api::ingest_jobs::drain_pending(&api.pipeline, &api.db, &api.queue)
+    // The retention window matches the configuration default; these tests
+    // are about the queue, not about job history.
+    paperflow_api::ingest_jobs::drain_pending(
+        &api.pipeline,
+        &api.db,
+        &api.queue,
+        api.settings.ingest_job_retention_days,
+    )
 }
 
 async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -496,6 +503,64 @@ async fn a_browser_replacement_is_queued_like_an_upload() {
     let page = String::from_utf8(body.to_vec()).unwrap();
     assert!(page.contains("Published"), "{page}");
     assert_eq!(api.db.list_papers().unwrap().len(), 1);
+}
+
+// --- Job history retention -------------------------------------------------------------------
+
+#[tokio::test]
+async fn job_history_is_pruned_and_a_pruned_jobs_page_answers_404() {
+    // Terminal jobs are history: a status page is read once, shortly after
+    // the job finishes, so old rows are pruned after the retention window
+    // (the config default, a week) instead of accumulating without bound.
+    let (_temp, api) = setup(None);
+    let pdf = build_pdf(&["Pruned History Paper", "Some body text."], None, None);
+
+    // An old terminal job, crafted through the public database methods with
+    // a `finished_at` years in the past.
+    let old = api
+        .db
+        .insert_ingest_job("paper", "2020-01-01T00:00:00Z")
+        .unwrap();
+    api.db
+        .finish_ingest_job(old, "done", "2020-01-02T00:00:00Z", "ancient-paper", "")
+        .unwrap();
+
+    // A real upload goes through the queue and runs on drain; the job
+    // completion prunes, so the old row is gone by the time it finishes.
+    let mut upload = upload_request(&pdf, "paper.pdf");
+    upload
+        .headers_mut()
+        .insert(header::ACCEPT, "text/html".parse().unwrap());
+    let (status, headers, _body) = send(&api.router, upload).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let fresh = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("the redirect names the job page")
+        .split_once("/api/ingest/jobs/")
+        .expect("the redirect points at a job")
+        .1
+        .to_string();
+
+    assert_eq!(drain(&api), 1);
+
+    // The recent job's page still renders…
+    let (status, _headers, body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{fresh}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains("Published"), "{page}");
+
+    // …and the pruned one's page 404s.
+    let (status, _headers, _body) = send(
+        &api.router,
+        empty_request(Method::GET, &format!("/api/ingest/jobs/{old}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // --- Stale replacement confirmations --------------------------------------------------------
