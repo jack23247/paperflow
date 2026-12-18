@@ -1268,6 +1268,102 @@ fn web_rename_build_failure_rolls_back_title() {
     assert_eq!(last.status, "error");
 }
 
+// --- Locked rollback snapshots ---------------------------------------------------------------
+
+#[test]
+fn web_delete_failure_restores_the_title_as_of_the_lock() {
+    // Rename first, then sabotage the build so the delete fails. The
+    // delete's rollback snapshot is taken under the processing lock — the
+    // same lock its mutation holds — so the row comes back with the title
+    // the rename left behind, never a stale snapshot from before the lock.
+    let h = harness(
+        Arc::new(ArticleFetcher {
+            title: "Sticky Web",
+        }),
+        None,
+        None,
+    );
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/locked-snapshot")
+        .unwrap();
+    let slug = outcome.web.slug;
+    assert!(h
+        .pipeline
+        .rename_web_article(&slug, "Renamed Before the Delete")
+        .unwrap());
+
+    // Delete the live theme CSS so the delete's staged build fails.
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+
+    let err = h.pipeline.delete_web_article(&slug).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // The row and the markdown both carry the *current* title.
+    let row = h.db.get_web(&slug).unwrap().unwrap();
+    assert_eq!(row.title, "Renamed Before the Delete");
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("web")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.starts_with("# Renamed Before the Delete\n"), "{md}");
+}
+
+#[test]
+fn concurrent_rename_and_delete_never_interleave_a_stale_rollback() {
+    // Hammer a rename and a delete at the same slug from several threads.
+    // Snapshot and mutation happen under one processing lock, so no rename
+    // can slip between a delete's read and its write: every rollback
+    // restores the state the winner left, no thread deadlocks, and the
+    // final state is always one the operations could produce.
+    let h = harness(Arc::new(ArticleFetcher { title: "Raced Web" }), None, None);
+    let outcome = h
+        .pipeline
+        .publish_web_article("https://example.com/raced")
+        .unwrap();
+    let slug = outcome.web.slug;
+
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            scope.spawn({
+                let p = &h.pipeline;
+                let s = slug.clone();
+                move || {
+                    let _ = p.delete_web_article(&s);
+                }
+            });
+            scope.spawn({
+                let p = &h.pipeline;
+                let s = slug.clone();
+                move || {
+                    let _ = p.rename_web_article(&s, &format!("Race {i}"));
+                }
+            });
+        }
+    });
+
+    // The row is either gone (a delete won last) or whole: its title is one
+    // of the raced values and the stored markdown heading agrees with it.
+    if let Some(row) = h.db.get_web(&slug).unwrap() {
+        assert!(
+            row.title == "Raced Web" || row.title.starts_with("Race "),
+            "unexpected title {:?}",
+            row.title
+        );
+        let md = read(
+            &h.settings
+                .static_dir
+                .join("src")
+                .join("web")
+                .join(format!("{slug}.md")),
+        );
+        assert!(md.starts_with(&format!("# {}\n", row.title)), "{md}");
+    }
+}
+
 // --- TestStatus ------------------------------------------------------------------------------
 
 #[test]

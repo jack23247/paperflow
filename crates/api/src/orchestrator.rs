@@ -732,13 +732,16 @@ impl Pipeline {
 
     /// Remove a paper from the book and the database. `Ok(false)` when unknown.
     pub fn delete_paper(&self, slug: &str) -> Result<bool, PipelineError> {
+        // The lock is taken before the rollback snapshot: a rename that lands
+        // between an unlocked read and the mutation would otherwise be
+        // clobbered by the rollback restoring the stale row.
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some((paper, had_summary)) = self.db.get_paper_with_summary(slug)? else {
             return Ok(false);
         };
         // Remember the digest so a failed delete can restore it: forgetting it
         // would make the paper re-uploadable while it is still in the book.
         let digest = self.db.digest_of(DigestKind::Paper, slug)?;
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             let _ = fs::remove_file(
@@ -780,13 +783,14 @@ impl Pipeline {
     /// `Ok(true)` immediately when the title is unchanged (no rebuild needed).
     /// On failure the old title is restored.
     pub fn rename_paper(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        // Snapshot under the lock (see [`Pipeline::delete_paper`]).
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some((paper, _)) = self.db.get_paper_with_summary(slug)? else {
             return Ok(false);
         };
         if title == paper.title {
             return Ok(true);
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             rewrite_md_heading(
@@ -947,10 +951,11 @@ impl Pipeline {
 
     /// Remove a web article from the book and the database. `Ok(false)` when unknown.
     pub fn delete_web_article(&self, slug: &str) -> Result<bool, PipelineError> {
+        // Snapshot under the lock (see [`Pipeline::delete_paper`]).
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(web) = self.db.get_web(slug)? else {
             return Ok(false);
         };
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             let _ = fs::remove_file(
@@ -979,13 +984,14 @@ impl Pipeline {
     /// SUMMARY sections carry the new title. Returns `Ok(false)` when the slug
     /// is unknown, `Ok(true)` immediately when the title is unchanged.
     pub fn rename_web_article(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        // Snapshot under the lock (see [`Pipeline::delete_paper`]).
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(web) = self.db.get_web(slug)? else {
             return Ok(false);
         };
         if title == web.title {
             return Ok(true);
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             rewrite_md_heading(
@@ -1233,13 +1239,16 @@ impl Pipeline {
     /// Remove a document from the book and the database. `Ok(false)` when
     /// unknown.
     pub fn delete_document(&self, slug: &str) -> Result<bool, PipelineError> {
+        // The lock is taken before the rollback snapshot: a rename that lands
+        // between an unlocked read and the mutation would otherwise be
+        // clobbered by the rollback restoring the stale row.
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(document) = self.db.get_document(slug)? else {
             return Ok(false);
         };
         // Remember the digest so a failed delete can restore it: forgetting it
         // would make the document re-uploadable while it is still in the book.
         let digest = self.db.digest_of(DigestKind::Document, slug)?;
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             let _ = fs::remove_file(
@@ -1280,13 +1289,14 @@ impl Pipeline {
     /// SUMMARY sections carry the new title. Returns `Ok(false)` when the
     /// slug is unknown, `Ok(true)` immediately when the title is unchanged.
     pub fn rename_document(&self, slug: &str, title: &str) -> Result<bool, PipelineError> {
+        // Snapshot under the lock (see [`Pipeline::delete_paper`]).
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(document) = self.db.get_document(slug)? else {
             return Ok(false);
         };
         if title == document.title {
             return Ok(true);
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
             rewrite_md_heading(

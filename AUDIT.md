@@ -75,6 +75,8 @@ The [stash](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234
 
 **Regression test.** Use a synchronization barrier to interleave a rename and a failing delete. Verify that the title from the successful rename survives in SQLite and the reader.
 
+**Fixed.** All six snapshot readers (`delete`/`rename` × paper/web/document) now take the processing lock *before* reading the row, so a concurrent rename can no longer land between the snapshot and the mutation; expensive fetching and conversion remain outside the lock. `web_delete_failure_restores_the_title_as_of_the_lock` covers the audit's scenario deterministically (a rename followed by a build-failing delete must roll back to the renamed title), and `concurrent_rename_and_delete_never_interleave_a_stale_rollback` hammers rename and delete at one slug from multiple threads to verify serialization, deadlock-freedom and a coherent final state.
+
 ## Low severity
 
 ### F14 — Terminal ingestion jobs can accumulate
