@@ -207,16 +207,17 @@ pub enum PipelineError {
 ///
 /// A slug alone is not an identity: it is reused as soon as its row is
 /// gone, so a confirmation left open while the original is deleted and its
-/// slug taken by another item would destroy the *newer* item. `created_at`
-/// is immutable, so the `(slug, created_at)` pair names exactly one row for
-/// as long as it exists — a replacement whose target no longer matches is
-/// rejected with [`PipelineError::StaleReplacement`] instead of mutating
-/// whatever took the slug.
+/// slug taken by another item would destroy the *newer* item. The row's
+/// `AUTOINCREMENT` id is the immutable identity — never reused, so it names
+/// exactly one row for as long as it exists, even when two records share a
+/// slug *and* a whole-second `created_at` — and a replacement whose target
+/// no longer matches is rejected with [`PipelineError::StaleReplacement`]
+/// instead of mutating whatever took the slug.
 #[derive(Debug, Clone)]
 pub struct ReplaceTarget {
     pub slug: String,
-    /// The target row's `created_at`, exactly as stored.
-    pub created_at: String,
+    /// The target row's immutable id, exactly as stored.
+    pub id: i64,
 }
 
 impl ReplaceTarget {
@@ -670,7 +671,9 @@ impl Pipeline {
             // The replaced slug is about to be freed by this very commit, so
             // it does not block reusing its name.
             let slug = unique_slug(&self.db, &base_slug, replace_slug)?;
-            let paper = PaperRecord {
+            let mut paper = PaperRecord {
+                // The id is stamped back from the insert below.
+                id: 0,
                 slug: slug.clone(),
                 title: meta.title.clone(),
                 authors: meta.authors.join(", "),
@@ -687,7 +690,7 @@ impl Pipeline {
             // otherwise destroy the *newer* item (see [`ReplaceTarget`]).
             if let Some(target) = replace.as_ref() {
                 if let Some(row) = self.db.get_paper(&target.slug)? {
-                    if row.created_at != target.created_at {
+                    if row.id != target.id {
                         return Err(PipelineError::StaleReplacement);
                     }
                 }
@@ -723,7 +726,8 @@ impl Pipeline {
                     self.db.delete_paper(old)?;
                     self.db.delete_digests_for(DigestKind::Paper, old)?;
                 }
-                self.db.insert_paper(&paper, has_summary)?;
+                let paper_id = self.db.insert_paper(&paper, has_summary)?;
+                paper.id = paper_id;
                 // The digest is recorded with the row: publishing without one
                 // would silently disable dedup for this paper.
                 self.db
@@ -954,7 +958,9 @@ impl Pipeline {
                 }
             }
             let slug = unique_web_slug(&self.db, &base_slug, replace_slug)?;
-            let web = WebRecord {
+            let mut web = WebRecord {
+                // The id is stamped back from the insert below.
+                id: 0,
                 slug: slug.clone(),
                 url: article.url.clone(),
                 title: article.title.clone(),
@@ -966,7 +972,7 @@ impl Pipeline {
             // slug must still be the item this run collided with.
             if let Some(target) = replace.as_ref() {
                 if let Some(row) = self.db.get_web(&target.slug)? {
-                    if row.created_at != target.created_at {
+                    if row.id != target.id {
                         return Err(PipelineError::StaleReplacement);
                     }
                 }
@@ -993,7 +999,8 @@ impl Pipeline {
                 if let Some(old) = replace_slug {
                     self.db.delete_web(old)?;
                 }
-                self.db.insert_web_article(&web)?;
+                let web_id = self.db.insert_web_article(&web)?;
+                web.id = web_id;
                 let web_dir = work.join("static").join("src").join("web");
                 fs::create_dir_all(&web_dir)?;
                 fs::write(
@@ -1233,7 +1240,9 @@ impl Pipeline {
                 }
             }
             let slug = unique_document_slug(&self.db, &base_slug, replace_slug)?;
-            let document = DocumentRecord {
+            let mut document = DocumentRecord {
+                // The id is stamped back from the insert below.
+                id: 0,
                 slug: slug.clone(),
                 title: title.to_string(),
                 format: ext,
@@ -1245,7 +1254,7 @@ impl Pipeline {
             // slug must still be the item this run collided with.
             if let Some(target) = replace.as_ref() {
                 if let Some(row) = self.db.get_document(&target.slug)? {
-                    if row.created_at != target.created_at {
+                    if row.id != target.id {
                         return Err(PipelineError::StaleReplacement);
                     }
                 }
@@ -1276,7 +1285,8 @@ impl Pipeline {
                     self.db.delete_document(old)?;
                     self.db.delete_digests_for(DigestKind::Document, old)?;
                 }
-                self.db.insert_document(&document)?;
+                let document_id = self.db.insert_document(&document)?;
+                document.id = document_id;
                 // Recorded with the row: publishing without a dedup key would
                 // silently disable dedup for this document.
                 self.db.record_digest(

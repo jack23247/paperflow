@@ -120,6 +120,7 @@ mod tests {
     #[test]
     fn markdown_shape_mirrors_the_web_builder() {
         let doc = DocumentRecord {
+            id: 0,
             slug: "my-notes".into(),
             title: "My <Notes>".into(),
             format: "md".into(),
@@ -138,6 +139,7 @@ mod tests {
     #[test]
     fn markdown_strips_unicode() {
         let doc = DocumentRecord {
+            id: 0,
             slug: "my-notes".into(),
             title: "My “Notes”—2026".into(),
             format: "md".into(),

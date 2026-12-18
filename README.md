@@ -118,13 +118,15 @@ willing to wait for an answer than the one who filled in the form. Documents
 and articles still run inside their own request.
 
 Pressing the button twice is refused: a key works once. A replacement is also
-bound to the *identity* of the stored item, not just its slug — a slug is
-reused as soon as its row is gone. For uploads the identity rides in the stash;
-the article replace endpoint takes it as a `target_created` form field (the
-duplicate page posts it; direct API callers must too). A confirmation whose
-target was deleted and whose slug has since been taken by a different item is
-refused with 409 rather than overwriting the newer one; one whose target is
-simply gone degrades to a plain publication.
+bound to the *immutable identity* of the stored item — its row id, which is
+never reused — not just its slug: a slug is reused as soon as its row is gone,
+and `created_at` only distinguishes rows to the second. For uploads the
+identity rides in the stash; the article replace endpoint takes it as a
+`target_id` form field (the duplicate page posts it; direct API callers must
+too — the record JSON exposes `id`). A confirmation whose target was deleted
+and whose slug has since been taken by a different item is refused with 409
+rather than overwriting the newer one; one whose target is simply gone
+degrades to a plain publication.
 
 ### 4. Technical constraints
 
@@ -397,7 +399,7 @@ a control surface for someone who may not talk to the bot.
 | DELETE | `/api/documents/{slug}` | Delete document |
 | POST | `/api/documents/{slug}/rename` | Rename document |
 | POST | `/api/web` | Ingest article URL |
-| POST | `/api/web/{slug}/replace` | Overwrite an article by fetching its URL again (requires a `target_created` field binding the replacement to the stored item; 400 without it, 409 if stale) |
+| POST | `/api/web/{slug}/replace` | Overwrite an article by fetching its URL again (requires a `target_id` field binding the replacement to the stored row's id; 400 without it, 409 if stale) |
 | GET | `/api/web` | List articles |
 | DELETE | `/api/web/{slug}` | Delete article |
 | GET | `/api/system/status` | Pipeline health, storage and build status |

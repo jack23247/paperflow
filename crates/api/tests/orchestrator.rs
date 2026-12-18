@@ -608,7 +608,7 @@ fn a_replacement_that_cannot_be_extracted_keeps_the_original() {
     // deleted.
     let target = ReplaceTarget {
         slug: first.paper.slug.clone(),
-        created_at: first.paper.created_at.clone(),
+        id: first.paper.id,
     };
     let err = h
         .pipeline
@@ -653,7 +653,7 @@ fn a_web_replacement_whose_fetch_fails_keeps_the_archived_copy() {
     // The site is down for the replacement fetch.
     let target = ReplaceTarget {
         slug: first.web.slug.clone(),
-        created_at: first.web.created_at.clone(),
+        id: first.web.id,
     };
     let err = h.pipeline.replace_web_article(url, &target).unwrap_err();
     assert!(matches!(err, PipelineError::Web(_)), "{err:?}");
@@ -685,7 +685,7 @@ fn a_document_replacement_whose_conversion_fails_keeps_the_original() {
 
     let target = ReplaceTarget {
         slug: first.document.slug.clone(),
-        created_at: first.document.created_at.clone(),
+        id: first.document.id,
     };
     let err = h
         .pipeline
@@ -718,7 +718,7 @@ fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
 
     let target = ReplaceTarget {
         slug: first.paper.slug.clone(),
-        created_at: first.paper.created_at.clone(),
+        id: first.paper.id,
     };
     let second = h.pipeline.replace_paper(&second_pdf, &target).unwrap();
 
@@ -745,8 +745,12 @@ fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
 fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
     // The audit's scenario: a confirmation left open while the original is
     // deleted and its slug taken by a *different* item. The target is bound
-    // to the stored row's identity, so the stale confirmation is rejected
-    // and the newer item survives.
+    // to the stored row's immutable id — never the slug alone, and no longer
+    // `created_at`, which only distinguishes rows to the second — so the
+    // stale confirmation is rejected, the newer item survives, and a fresh
+    // confirmation for the newer row still works. Whether the two records
+    // share a whole second is irrelevant; see the db-level fixture in
+    // `test_db.rs` for the forced same-timestamp collision.
     let h = paper_harness();
     let first_pdf = build_pdf(
         &["Edition One", "first body text"],
@@ -757,7 +761,7 @@ fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
     let slug = first.paper.slug.clone();
     let stale_target = ReplaceTarget {
         slug: slug.clone(),
-        created_at: first.paper.created_at.clone(),
+        id: first.paper.id,
     };
 
     // The original goes away and a different paper takes its slug.
@@ -769,6 +773,7 @@ fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
     );
     let second = h.pipeline.process_paper(&second_pdf).unwrap();
     assert_eq!(second.paper.slug, slug, "the fixture must reuse the slug");
+    assert_ne!(first.paper.id, second.paper.id);
 
     // The stale confirmation is rejected …
     let err = h
@@ -779,7 +784,7 @@ fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
 
     // … and the newer item survives row, digest and file alike.
     let row = h.db.get_paper(&slug).unwrap().unwrap();
-    assert_eq!(row.created_at, second.paper.created_at);
+    assert_eq!(row.id, second.paper.id);
     let dup = h.pipeline.process_paper(&second_pdf).unwrap_err();
     assert!(
         matches!(dup, PipelineError::DuplicateDigestPaper(_)),
@@ -793,6 +798,29 @@ fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
             .join(format!("{slug}.md")),
     );
     assert!(md.contains("second body text"), "{md}");
+
+    // A confirmation bound to the *newer* row's id succeeds: the identity
+    // check separates the two records, it does not refuse the slug.
+    let fresh_target = ReplaceTarget {
+        slug: slug.clone(),
+        id: second.paper.id,
+    };
+    let third_pdf = build_pdf(
+        &["Edition One", "third body text"],
+        Some("Edition One"),
+        None,
+    );
+    let third = h.pipeline.replace_paper(&third_pdf, &fresh_target).unwrap();
+    assert_eq!(third.paper.slug, slug);
+    assert_eq!(h.db.list_papers().unwrap().len(), 1);
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{slug}.md")),
+    );
+    assert!(md.contains("third body text"), "{md}");
     assert_work_clean(&h);
 }
 
@@ -812,7 +840,7 @@ fn a_stale_web_replacement_never_touches_the_article_that_reused_the_slug() {
     let slug = first.web.slug.clone();
     let stale_target = ReplaceTarget {
         slug: slug.clone(),
-        created_at: first.web.created_at.clone(),
+        id: first.web.id,
     };
 
     // The original goes away and a different article takes its slug.
@@ -822,6 +850,7 @@ fn a_stale_web_replacement_never_touches_the_article_that_reused_the_slug() {
         .publish_web_article("https://example.com/second")
         .unwrap();
     assert_eq!(second.web.slug, slug, "the fixture must reuse the slug");
+    assert_ne!(first.web.id, second.web.id);
 
     // The stale confirmation is rejected …
     let err = h
@@ -833,6 +862,26 @@ fn a_stale_web_replacement_never_touches_the_article_that_reused_the_slug() {
     // … and the newer article survives, URL and file alike.
     let row = h.db.get_web(&slug).unwrap().unwrap();
     assert_eq!(row.url, "https://example.com/second");
+    assert_eq!(row.id, second.web.id);
+    assert!(h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{slug}.md"))
+        .is_file());
+
+    // A confirmation bound to the newer row's id succeeds (see the paper
+    // fixture for why the identity is the row id, not the timestamp).
+    let fresh_target = ReplaceTarget {
+        slug: slug.clone(),
+        id: second.web.id,
+    };
+    let refreshed = h
+        .pipeline
+        .replace_web_article("https://example.com/second", &fresh_target)
+        .unwrap();
+    assert_eq!(refreshed.web.slug, slug);
     assert!(h
         .settings
         .static_dir
@@ -853,7 +902,7 @@ fn a_stale_document_replacement_never_touches_the_item_that_reused_the_slug() {
     let slug = first.document.slug.clone();
     let stale_target = ReplaceTarget {
         slug: slug.clone(),
-        created_at: first.document.created_at.clone(),
+        id: first.document.id,
     };
 
     // The original goes away and a different document takes its slug.
@@ -866,6 +915,7 @@ fn a_stale_document_replacement_never_touches_the_item_that_reused_the_slug() {
         second.document.slug, slug,
         "the fixture must reuse the slug"
     );
+    assert_ne!(first.document.id, second.document.id);
 
     // The stale confirmation is rejected …
     let err = h
@@ -877,7 +927,7 @@ fn a_stale_document_replacement_never_touches_the_item_that_reused_the_slug() {
     // … and the newer item survives, digest included: its exact bytes are
     // still recognised as stored.
     let row = h.db.get_document(&slug).unwrap().unwrap();
-    assert_eq!(row.created_at, second.document.created_at);
+    assert_eq!(row.id, second.document.id);
     let dup = h
         .pipeline
         .process_document("whatever.txt", b"second body text\n")
@@ -894,6 +944,30 @@ fn a_stale_document_replacement_never_touches_the_item_that_reused_the_slug() {
             .join(format!("{slug}.md")),
     );
     assert!(md.contains("second body text"), "{md}");
+
+    // A confirmation bound to the newer row's id succeeds (see the paper
+    // fixture for why the identity is the row id, not the timestamp).
+    let fresh_target = ReplaceTarget {
+        slug: slug.clone(),
+        id: second.document.id,
+    };
+    let replaced = h
+        .pipeline
+        .replace_document("replacement.md", b"# New\n\nnew body\n", &fresh_target)
+        .unwrap();
+    // The replacement's own filename gives its slug, and the targeted row
+    // goes with it: one document remains, carrying the new content.
+    assert_eq!(replaced.document.slug, "replacement");
+    assert!(h.db.get_document(&slug).unwrap().is_none());
+    assert_eq!(h.db.list_documents().unwrap().len(), 1);
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("documents")
+            .join(format!("{}.md", replaced.document.slug)),
+    );
+    assert!(md.contains("new body"), "{md}");
     assert_work_clean(&h);
 }
 
@@ -1545,6 +1619,7 @@ fn status_counts_and_ok() {
     );
     h.pipeline.process_paper(&pdf).unwrap();
     h.db.insert_web_article(&WebRecord {
+        id: 0,
         slug: "s".to_string(),
         url: "https://example.com/s".to_string(),
         title: "S".to_string(),
@@ -1595,6 +1670,7 @@ fn initial_book_builds_even_when_db_rows_have_no_markdown() {
     // leaving the reader with nothing to serve.
     let h = paper_harness();
     h.db.insert_web_article(&WebRecord {
+        id: 0,
         slug: "ghost-article".to_string(),
         url: "https://example.com/ghost".to_string(),
         title: "Ghost Article".to_string(),
@@ -2374,6 +2450,7 @@ fn a_crash_between_the_database_and_the_files_is_reverted_on_restart() {
     h.db.delete_paper(&slug).unwrap();
     h.db.delete_digests_for(DigestKind::Paper, &slug).unwrap();
     let replacement = PaperRecord {
+        id: 0,
         slug: slug.clone(),
         title: "Edition Two".to_string(),
         authors: String::new(),
@@ -2484,6 +2561,7 @@ fn a_crash_mid_swap_is_resolved_as_published_on_restart() {
     // staged generation under `.publish.new` + the marker.
     h.db.begin_publication("publish_paper").unwrap();
     let second = PaperRecord {
+        id: 0,
         slug: "second-paper".to_string(),
         title: "Second Paper".to_string(),
         authors: String::new(),

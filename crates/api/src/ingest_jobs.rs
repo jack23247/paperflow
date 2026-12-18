@@ -331,14 +331,14 @@ mod tests {
                 b"pdf".to_vec(),
                 ReplaceTarget {
                     slug: "old-slug".to_string(),
-                    created_at: "t0".to_string(),
+                    id: 42,
                 },
             )
             .unwrap();
         assert!(queue.take(1).unwrap().replace.is_none());
         let replace = queue.take(2).unwrap().replace.expect("target");
         assert_eq!(replace.slug, "old-slug");
-        assert_eq!(replace.created_at, "t0");
+        assert_eq!(replace.id, 42);
     }
 
     #[test]
@@ -374,6 +374,7 @@ mod tests {
     fn a_duplicate_failure_names_the_item_already_there() {
         use paperflow_core::models::PaperRecord;
         let existing = PaperRecord {
+            id: 0,
             slug: "some-paper".to_string(),
             title: "Some Paper".to_string(),
             authors: String::new(),

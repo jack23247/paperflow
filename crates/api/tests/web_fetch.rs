@@ -179,6 +179,7 @@ fn http_error_is_isolated() {
 #[test]
 fn renders_heading_source_table_and_body() {
     let web = WebRecord {
+        id: 0,
         slug: "my-post".to_string(),
         url: "https://example.com/my-post".to_string(),
         title: "My Post".to_string(),
@@ -198,6 +199,7 @@ fn build_web_markdown_escapes_html_in_title_and_url() {
     // URL are interpolated into the Markdown source, so angle brackets are
     // escaped before they can become live markup on the page.
     let web = WebRecord {
+        id: 0,
         slug: "s".to_string(),
         url: "https://example.com/<x>".to_string(),
         title: "<b>T</b>".to_string(),
@@ -213,6 +215,7 @@ fn build_web_markdown_escapes_html_in_title_and_url() {
 #[test]
 fn empty_body_placeholder() {
     let web = WebRecord {
+        id: 0,
         slug: "s".to_string(),
         url: "https://example.com/x".to_string(),
         title: "T".to_string(),

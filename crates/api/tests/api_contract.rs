@@ -755,8 +755,7 @@ async fn a_stale_web_confirmation_is_refused_and_the_newer_article_survives() {
     assert_eq!(status, StatusCode::CONFLICT);
     let page = String::from_utf8(body.to_vec()).unwrap();
     let url_field = hidden_field(&page, "url").expect("the offer carries the URL");
-    let target_created =
-        hidden_field(&page, "target_created").expect("the offer binds the row identity");
+    let target_id = hidden_field(&page, "target_id").expect("the offer binds the row identity");
 
     // The original is deleted and a different article takes its slug.
     let (status, _headers, _body) = send(
@@ -788,7 +787,7 @@ async fn a_stale_web_confirmation_is_refused_and_the_newer_article_survives() {
             &format!("/api/web/{slug}/replace"),
             &[
                 ("url", url_field.as_str()),
-                ("target_created", target_created.as_str()),
+                ("target_id", target_id.as_str()),
             ],
         ),
     )
@@ -1042,15 +1041,16 @@ async fn replacing_an_article_fetches_it_again() {
     .await;
     let created = json_body(&body);
     let slug = created["slug"].as_str().unwrap().to_string();
-    let target_created = created["created_at"].as_str().unwrap().to_string();
+    let target_id = created["id"].as_i64().unwrap();
 
-    // The replacement is bound to the stored row's identity: the duplicate
-    // page posts `target_created` alongside the URL, and so does any client.
+    // The replacement is bound to the stored row's immutable id: the
+    // duplicate page posts `target_id` alongside the URL, and so does any
+    // client, reading the id from the record JSON.
     let (status, _headers, _body) = send(
         &api.router,
         form_request(
             &format!("/api/web/{slug}/replace"),
-            &[("url", url), ("target_created", target_created.as_str())],
+            &[("url", url), ("target_id", &target_id.to_string())],
         ),
     )
     .await;

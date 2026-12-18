@@ -160,8 +160,14 @@ impl Database {
 
     // --- Papers ------------------------------------------------------------------
 
-    pub fn insert_paper(&self, paper: &PaperRecord, has_summary: bool) -> Result<()> {
-        self.lock().execute(
+    /// Insert a paper row and return the `AUTOINCREMENT` id it was assigned.
+    ///
+    /// The id is the row's immutable identity — never reused, so it names
+    /// exactly one paper even after its slug is deleted and taken by another
+    /// item. Callers stamp it back onto the record they hand out.
+    pub fn insert_paper(&self, paper: &PaperRecord, has_summary: bool) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
             "INSERT INTO papers (slug, title, authors, year, venue, doi, \
              markdown_path, has_summary, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -177,14 +183,14 @@ impl Database {
                 paper.created_at,
             ],
         )?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn get_paper(&self, slug: &str) -> Result<Option<PaperRecord>> {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, title, authors, year, venue, doi, markdown_path, created_at \
+                "SELECT id, slug, title, authors, year, venue, doi, markdown_path, created_at \
                  FROM papers WHERE slug = ?1",
                 params![slug],
                 paper_row,
@@ -196,8 +202,8 @@ impl Database {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, title, authors, year, venue, doi, markdown_path, created_at, \
-                 has_summary FROM papers WHERE slug = ?1",
+                "SELECT id, slug, title, authors, year, venue, doi, markdown_path, \
+                 created_at, has_summary FROM papers WHERE slug = ?1",
                 params![slug],
                 |row| Ok((paper_row(row)?, row.get::<_, i32>("has_summary")? != 0)),
             )
@@ -219,7 +225,7 @@ impl Database {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, title, authors, year, venue, doi, markdown_path, created_at \
+                "SELECT id, slug, title, authors, year, venue, doi, markdown_path, created_at \
                  FROM papers WHERE doi = ?1",
                 params![doi],
                 paper_row,
@@ -231,7 +237,7 @@ impl Database {
         Ok(self
             .lock()
             .prepare(
-                "SELECT slug, title, authors, year, venue, doi, markdown_path, created_at \
+                "SELECT id, slug, title, authors, year, venue, doi, markdown_path, created_at \
                       FROM papers ORDER BY created_at DESC",
             )?
             .query_map([], paper_row)?
@@ -242,8 +248,8 @@ impl Database {
         Ok(self
             .lock()
             .prepare(
-                "SELECT slug, title, authors, year, venue, doi, markdown_path, created_at, \
-                      has_summary FROM papers ORDER BY created_at DESC",
+                "SELECT id, slug, title, authors, year, venue, doi, markdown_path, \
+                      created_at, has_summary FROM papers ORDER BY created_at DESC",
             )?
             .query_map([], |row| {
                 Ok((paper_row(row)?, row.get::<_, i32>("has_summary")? != 0))
@@ -260,8 +266,11 @@ impl Database {
 
     // --- Web articles ---------------------------------------------------------------
 
-    pub fn insert_web_article(&self, web: &WebRecord) -> Result<()> {
-        self.lock().execute(
+    /// Insert a web-article row and return its assigned immutable id (see
+    /// [`Database::insert_paper`]).
+    pub fn insert_web_article(&self, web: &WebRecord) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
             "INSERT INTO web_articles (slug, url, title, markdown_path, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -272,14 +281,14 @@ impl Database {
                 web.created_at
             ],
         )?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn get_web(&self, slug: &str) -> Result<Option<WebRecord>> {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, url, title, markdown_path, created_at \
+                "SELECT id, slug, url, title, markdown_path, created_at \
                  FROM web_articles WHERE slug = ?1",
                 params![slug],
                 web_row,
@@ -291,7 +300,7 @@ impl Database {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, url, title, markdown_path, created_at \
+                "SELECT id, slug, url, title, markdown_path, created_at \
                  FROM web_articles WHERE url = ?1",
                 params![url],
                 web_row,
@@ -303,7 +312,7 @@ impl Database {
         Ok(self
             .lock()
             .prepare(
-                "SELECT slug, url, title, markdown_path, created_at \
+                "SELECT id, slug, url, title, markdown_path, created_at \
                       FROM web_articles ORDER BY created_at DESC",
             )?
             .query_map([], web_row)?
@@ -333,8 +342,11 @@ impl Database {
 
     // --- Documents ---------------------------------------------------------------
 
-    pub fn insert_document(&self, document: &DocumentRecord) -> Result<()> {
-        self.lock().execute(
+    /// Insert a document row and return its assigned immutable id (see
+    /// [`Database::insert_paper`]).
+    pub fn insert_document(&self, document: &DocumentRecord) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
             "INSERT INTO documents (slug, title, format, markdown_path, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -345,14 +357,14 @@ impl Database {
                 document.created_at
             ],
         )?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn get_document(&self, slug: &str) -> Result<Option<DocumentRecord>> {
         Ok(self
             .lock()
             .query_row(
-                "SELECT slug, title, format, markdown_path, created_at \
+                "SELECT id, slug, title, format, markdown_path, created_at \
                  FROM documents WHERE slug = ?1",
                 params![slug],
                 document_row,
@@ -364,7 +376,7 @@ impl Database {
         Ok(self
             .lock()
             .prepare(
-                "SELECT slug, title, format, markdown_path, created_at \
+                "SELECT id, slug, title, format, markdown_path, created_at \
                       FROM documents ORDER BY created_at DESC",
             )?
             .query_map([], document_row)?
@@ -746,9 +758,12 @@ impl Database {
 }
 
 /// The columns each record table contributes to the publication snapshot,
-/// in snapshot order. `id` is left out on purpose: rows come back with
-/// fresh rowids, and nothing references a record's rowid.
-const PUBLICATION_PAPER_COLUMNS: [&str; 9] = [
+/// in snapshot order. The `AUTOINCREMENT` id is part of the snapshot on
+/// purpose: it is the row's immutable identity (a replacement confirmation
+/// is bound to it), so a revert must restore rows with their original ids,
+/// not fresh rowids.
+const PUBLICATION_PAPER_COLUMNS: [&str; 10] = [
+    "id",
     "slug",
     "title",
     "authors",
@@ -759,9 +774,16 @@ const PUBLICATION_PAPER_COLUMNS: [&str; 9] = [
     "has_summary",
     "created_at",
 ];
-const PUBLICATION_WEB_COLUMNS: [&str; 5] = ["slug", "url", "title", "markdown_path", "created_at"];
-const PUBLICATION_DOCUMENT_COLUMNS: [&str; 5] =
-    ["slug", "title", "format", "markdown_path", "created_at"];
+const PUBLICATION_WEB_COLUMNS: [&str; 6] =
+    ["id", "slug", "url", "title", "markdown_path", "created_at"];
+const PUBLICATION_DOCUMENT_COLUMNS: [&str; 6] = [
+    "id",
+    "slug",
+    "title",
+    "format",
+    "markdown_path",
+    "created_at",
+];
 const PUBLICATION_DIGEST_COLUMNS: [&str; 4] = ["kind", "sha256", "slug", "created_at"];
 
 /// Every row of one table as JSON value arrays, for the snapshot.
@@ -869,6 +891,7 @@ fn ingest_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IngestJob> {
 
 fn paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperRecord> {
     Ok(PaperRecord {
+        id: row.get("id")?,
         slug: row.get("slug")?,
         title: row.get("title")?,
         authors: row.get("authors")?,
@@ -882,6 +905,7 @@ fn paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperRecord> {
 
 fn web_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebRecord> {
     Ok(WebRecord {
+        id: row.get("id")?,
         slug: row.get("slug")?,
         url: row.get("url")?,
         title: row.get("title")?,
@@ -892,6 +916,7 @@ fn web_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebRecord> {
 
 fn document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> {
     Ok(DocumentRecord {
+        id: row.get("id")?,
         slug: row.get("slug")?,
         title: row.get("title")?,
         format: row.get("format")?,
@@ -1142,8 +1167,11 @@ mod tests {
         let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
 
         // A small library: one paper with a digest and a summary flag, one
-        // document, one article.
-        let paper = PaperRecord {
+        // document, one article. The ids are stamped back from the inserts:
+        // the snapshot carries them, and the revert must restore the exact
+        // identities.
+        let mut paper = PaperRecord {
+            id: 0,
             slug: "some-paper".to_string(),
             title: "Some Paper".to_string(),
             authors: "A. Author".to_string(),
@@ -1153,25 +1181,27 @@ mod tests {
             markdown_path: "papers/some-paper.md".to_string(),
             created_at: "t0".to_string(),
         };
-        db.insert_paper(&paper, true).unwrap();
+        paper.id = db.insert_paper(&paper, true).unwrap();
         db.record_digest(DigestKind::Paper, "abc", "some-paper", "t0")
             .unwrap();
-        let document = DocumentRecord {
+        let mut document = DocumentRecord {
+            id: 0,
             slug: "some-doc".to_string(),
             title: "Some Doc".to_string(),
             format: "md".to_string(),
             markdown_path: "documents/some-doc.md".to_string(),
             created_at: "t0".to_string(),
         };
-        db.insert_document(&document).unwrap();
-        let article = WebRecord {
+        document.id = db.insert_document(&document).unwrap();
+        let mut article = WebRecord {
+            id: 0,
             slug: "some-site".to_string(),
             url: "https://example.com".to_string(),
             title: "Some Site".to_string(),
             markdown_path: "web/some-site.md".to_string(),
             created_at: "t0".to_string(),
         };
-        db.insert_web_article(&article).unwrap();
+        article.id = db.insert_web_article(&article).unwrap();
 
         // The journal snapshots the whole library and names the operation.
         db.begin_publication("test-op").unwrap();
@@ -1183,6 +1213,7 @@ mod tests {
         // A replacement gone wrong: the paper and its digest are replaced by
         // another paper, the article is deleted.
         let replacement = PaperRecord {
+            id: 0,
             slug: "other-paper".to_string(),
             title: "Other Paper".to_string(),
             ..paper.clone()
@@ -1220,6 +1251,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
         let paper = PaperRecord {
+            id: 0,
             slug: "some-paper".to_string(),
             title: "Some Paper".to_string(),
             authors: String::new(),

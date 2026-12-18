@@ -24,10 +24,10 @@ pub const TTL: Duration = Duration::from_secs(30 * 60);
 pub struct StashedUpload {
     /// The stored item the upload collided with.
     pub slug: String,
-    /// That item's `created_at`, the second half of its identity: a slug is
-    /// reused once its row is gone, so a confirmation is only trustworthy
+    /// That item's immutable row id, the other half of its identity: a slug
+    /// is reused once its row is gone, so a confirmation is only trustworthy
     /// while the row at the slug is still the one this entry collided with.
-    pub created_at: String,
+    pub record_id: i64,
     /// The uploaded file's name, for documents: re-ingesting needs it for the
     /// format check and the title fallback, and neither is recoverable from
     /// the stored record alone.
@@ -38,7 +38,7 @@ pub struct StashedUpload {
 #[derive(Debug)]
 struct Entry {
     slug: String,
-    created_at: String,
+    record_id: i64,
     filename: Option<String>,
     bytes: Vec<u8>,
     expires_at: Instant,
@@ -67,7 +67,7 @@ impl UploadStash {
     /// Remember an upload, evicting expired and then oldest entries to stay
     /// under the cap.
     ///
-    /// `slug`/`created_at` identify the stored item the upload collided
+    /// `slug`/`record_id` identify the stored item the upload collided
     /// with: the confirmation must only replace that exact row, never a
     /// later item that reused its slug.
     ///
@@ -77,7 +77,7 @@ impl UploadStash {
         &self,
         key: &str,
         slug: &str,
-        created_at: &str,
+        record_id: i64,
         filename: Option<&str>,
         bytes: Vec<u8>,
     ) -> bool {
@@ -90,7 +90,7 @@ impl UploadStash {
             key.to_string(),
             Entry {
                 slug: slug.to_string(),
-                created_at: created_at.to_string(),
+                record_id,
                 filename: filename.map(str::to_string),
                 bytes,
                 expires_at: Instant::now() + TTL,
@@ -111,7 +111,7 @@ impl UploadStash {
         let entry = inner.remove(key)?;
         Some(StashedUpload {
             slug: entry.slug,
-            created_at: entry.created_at,
+            record_id: entry.record_id,
             filename: entry.filename,
             bytes: entry.bytes,
         })
@@ -173,11 +173,11 @@ mod tests {
     #[test]
     fn a_stashed_upload_comes_back_once_and_only_once() {
         let stash = UploadStash::new(1024);
-        assert!(stash.put("k", "paper-slug", "t0", None, b"pdf".to_vec()));
+        assert!(stash.put("k", "paper-slug", 7, None, b"pdf".to_vec()));
         assert_eq!(stash.len(), 1);
         let taken = stash.take("k").expect("stashed");
         assert_eq!(taken.slug, "paper-slug");
-        assert_eq!(taken.created_at, "t0");
+        assert_eq!(taken.record_id, 7);
         assert_eq!(taken.bytes, b"pdf");
         assert_eq!(stash.len(), 0, "taking consumes the entry");
         assert!(stash.take("k").is_none());
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn a_document_keeps_the_name_it_was_uploaded_as() {
         let stash = UploadStash::new(1024);
-        assert!(stash.put("k", "slug", "t0", Some("notes.docx"), b"x".to_vec()));
+        assert!(stash.put("k", "slug", 7, Some("notes.docx"), b"x".to_vec()));
         let taken = stash.take("k").expect("stashed");
         assert_eq!(
             taken.filename.as_deref(),
@@ -204,18 +204,18 @@ mod tests {
     #[test]
     fn an_upload_larger_than_the_whole_cap_is_not_stashed() {
         let stash = UploadStash::new(4);
-        assert!(!stash.put("k", "slug", "t0", None, b"too long".to_vec()));
+        assert!(!stash.put("k", "slug", 7, None, b"too long".to_vec()));
         assert_eq!(stash.len(), 0);
     }
 
     #[test]
     fn the_cap_evicts_the_oldest_upload() {
         let stash = UploadStash::new(30);
-        assert!(stash.put("a", "s", "t0", None, vec![b'a'; 10]));
-        assert!(stash.put("b", "s", "t0", None, vec![b'b'; 10]));
-        assert!(stash.put("c", "s", "t0", None, vec![b'c'; 10]));
+        assert!(stash.put("a", "s", 1, None, vec![b'a'; 10]));
+        assert!(stash.put("b", "s", 2, None, vec![b'b'; 10]));
+        assert!(stash.put("c", "s", 3, None, vec![b'c'; 10]));
         assert!(
-            stash.put("d", "s", "t0", None, vec![b'd'; 10]),
+            stash.put("d", "s", 4, None, vec![b'd'; 10]),
             "fits after evicting"
         );
         assert_eq!(stash.len(), 3);
@@ -226,11 +226,11 @@ mod tests {
     #[test]
     fn replacing_a_key_does_not_double_count_it() {
         let stash = UploadStash::new(20);
-        assert!(stash.put("k", "s", "t0", None, vec![b'a'; 10]));
-        assert!(stash.put("k", "s", "t1", None, vec![b'b'; 10]));
+        assert!(stash.put("k", "s", 11, None, vec![b'a'; 10]));
+        assert!(stash.put("k", "s", 22, None, vec![b'b'; 10]));
         assert_eq!(stash.len(), 1);
         let taken = stash.take("k").expect("stashed");
         assert_eq!(taken.bytes, vec![b'b'; 10]);
-        assert_eq!(taken.created_at, "t1");
+        assert_eq!(taken.record_id, 22);
     }
 }

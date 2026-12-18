@@ -105,6 +105,12 @@ impl AiPass {
 /// A processed paper published in the book.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaperRecord {
+    /// The row's immutable identity: an `AUTOINCREMENT` id that is never
+    /// reused, so `(id)` names exactly one paper for as long as it exists —
+    /// a slug is reused as soon as its row is gone, and `created_at` only
+    /// distinguishes rows to the second. Records built before insertion
+    /// carry 0 until the id is stamped back from the insert.
+    pub id: i64,
     pub slug: String,
     pub title: String,
     pub authors: String,
@@ -181,6 +187,8 @@ pub struct FetchedArticle {
 /// A web article published in the book.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebRecord {
+    /// The row's immutable identity (see [`PaperRecord::id`]).
+    pub id: i64,
     pub slug: String,
     pub url: String,
     pub title: String,
@@ -197,6 +205,8 @@ pub struct WebRecord {
 /// `content_digests` table (see [`DigestKind::Document`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DocumentRecord {
+    /// The row's immutable identity (see [`PaperRecord::id`]).
+    pub id: i64,
     pub slug: String,
     pub title: String,
     /// Source file format without the dot, e.g. `docx`, `pdf`, `md`.

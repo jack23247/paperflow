@@ -39,11 +39,12 @@
 //!   was rejected (410 once the stashed upload has expired or been used). An
 //!   upload replaces itself with bytes held briefly by ``UploadStash``, because
 //!   a browser cannot resend a file input; an article re-posts its URL. The
-//!   replacement is bound to the stored item's identity (slug *and*
-//!   ``created_at``, carried by the stash or, for articles, by a
-//!   ``target_created`` form field): a confirmation whose target was deleted
-//!   and whose slug reused by another item answers 409 instead of destroying
-//!   the newer one.
+//!   replacement is bound to the stored item's immutable row id (carried by
+//!   the stash or, for articles, by a ``target_id`` form field): a
+//!   confirmation whose target was deleted and whose slug reused by another
+//!   item answers 409 instead of destroying the newer one — the id is never
+//!   reused, so even records sharing a slug and a whole-second ``created_at``
+//!   stay apart.
 //! * ``GET /health`` — liveness probe (200 JSON, no database access)
 //!
 //! The 303 target is an absolute ``{reader_url}/manage.html`` URL (``READER_URL``
@@ -92,10 +93,14 @@ use crate::stash::UploadStash;
 
 // --- Request/response models ---------------------------------------------------
 //
-// Field order mirrors the pydantic models exactly (JSON key stability).
+// Field order mirrors the pydantic models exactly (JSON key stability),
+// except for the additive `id` first field: the row's immutable identity,
+// which replacement confirmations bind to (a programmatic client reads it
+// here, a browser gets it from the duplicate page's hidden field).
 
 #[derive(Serialize)]
 struct PaperResponse {
+    id: i64,
     slug: String,
     title: String,
     authors: String,
@@ -110,6 +115,7 @@ struct PaperResponse {
 
 #[derive(Serialize)]
 struct WebResponse {
+    id: i64,
     slug: String,
     url: String,
     title: String,
@@ -120,6 +126,7 @@ struct WebResponse {
 
 #[derive(Serialize)]
 struct DocumentResponse {
+    id: i64,
     slug: String,
     title: String,
     /// Source file format without the dot, e.g. `docx` or `md`.
@@ -181,6 +188,7 @@ struct DeleteResponse {
 
 fn paper_response(paper: &PaperRecord, has_summary: bool) -> PaperResponse {
     PaperResponse {
+        id: paper.id,
         slug: paper.slug.clone(),
         title: paper.title.clone(),
         authors: paper.authors.clone(),
@@ -196,6 +204,7 @@ fn paper_response(paper: &PaperRecord, has_summary: bool) -> PaperResponse {
 
 fn web_response(web: &WebRecord) -> WebResponse {
     WebResponse {
+        id: web.id,
         slug: web.slug.clone(),
         url: web.url.clone(),
         title: web.title.clone(),
@@ -207,6 +216,7 @@ fn web_response(web: &WebRecord) -> WebResponse {
 
 fn document_response(document: &DocumentRecord) -> DocumentResponse {
     DocumentResponse {
+        id: document.id,
         slug: document.slug.clone(),
         title: document.title.clone(),
         format: document.format.clone(),
@@ -515,12 +525,12 @@ fn offer_replace(
     stash: &UploadStash,
     bytes: &[u8],
     slug: &str,
-    created_at: &str,
+    record_id: i64,
     filename: Option<&str>,
     action: &str,
 ) -> Option<ReplaceOffer> {
     let key = digest_hex(bytes);
-    if !stash.put(&key, slug, created_at, filename, bytes.to_vec()) {
+    if !stash.put(&key, slug, record_id, filename, bytes.to_vec()) {
         return None;
     }
     Some(ReplaceOffer {
@@ -1122,20 +1132,15 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
             // The offer binds the confirmation to the stored row's identity,
             // so the record is fetched here; if it is already gone the item
             // is not replaceable and the upload proceeds as a fresh one.
-            let created_at = state
-                .db
-                .get_paper(&slug)
-                .ok()
-                .flatten()
-                .map(|row| row.created_at);
-            if let Some(created_at) = created_at {
+            let record_id = state.db.get_paper(&slug).ok().flatten().map(|row| row.id);
+            if let Some(record_id) = record_id {
                 let detail = format!("an identical PDF is already stored as {slug}");
                 let reader_url = format!("/papers/{slug}.html");
                 let replace = offer_replace(
                     &state.stash,
                     &data,
                     &slug,
-                    &created_at,
+                    record_id,
                     None,
                     &format!("/api/papers/{slug}/replace"),
                 );
@@ -1235,7 +1240,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                     &state.stash,
                     &data,
                     &existing.slug,
-                    &existing.created_at,
+                    existing.id,
                     None,
                     &format!("/api/papers/{}/replace", existing.slug),
                 );
@@ -1263,7 +1268,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                     &state.stash,
                     &data,
                     &existing.slug,
-                    &existing.created_at,
+                    existing.id,
                     None,
                     &format!("/api/papers/{}/replace", existing.slug),
                 );
@@ -1459,7 +1464,7 @@ async fn form_replace_paper(
     // open across a delete-and-slug-reuse cannot overwrite the newer item.
     let target = ReplaceTarget {
         slug,
-        created_at: stashed.created_at,
+        id: stashed.record_id,
     };
     // A replacement runs the whole pipeline over the new bytes, which with the
     // AI passes on takes minutes: the same wait the upload form was made
@@ -1611,7 +1616,7 @@ async fn upload_document(
                     &state.stash,
                     &data,
                     &existing.slug,
-                    &existing.created_at,
+                    existing.id,
                     Some(filename.as_str()),
                     &format!("/api/documents/{}/replace", existing.slug),
                 );
@@ -1855,7 +1860,7 @@ async fn form_replace_document(
     // (see the paper replace handler for why).
     let target = ReplaceTarget {
         slug,
-        created_at: stashed.created_at,
+        id: stashed.record_id,
     };
     let pipeline = state.pipeline;
     let outcome = tokio::task::spawn_blocking(move || {
@@ -1941,7 +1946,7 @@ async fn publish_web(State(state): State<AppState>, headers: HeaderMap, body: By
                         value: existing.url.clone(),
                         // The web replace has no stash to carry the target's
                         // identity, so the form posts it alongside the URL.
-                        extra: Some(("target_created", existing.created_at.clone())),
+                        extra: Some(("target_id", existing.id.to_string())),
                     }),
                 );
             }
@@ -2112,18 +2117,27 @@ async fn form_replace_web(
     // duplicate page posts it as a hidden field: the confirmation is bound to
     // the stored row it was offered for, and a slug reused by a different
     // article in the meantime is rejected instead of overwritten.
-    let Some(target_created) = form_field(&body, "target_created") else {
+    let Some(target_id) = form_field(&body, "target_id") else {
         return request_error(
             &headers,
             &state.settings,
             StatusCode::BAD_REQUEST,
-            "expected a form field 'target_created' naming the stored item being replaced",
+            "expected a form field 'target_id' naming the stored item being replaced",
+            None,
+        );
+    };
+    let Ok(target_id) = target_id.parse::<i64>() else {
+        return request_error(
+            &headers,
+            &state.settings,
+            StatusCode::BAD_REQUEST,
+            "the 'target_id' form field is not a record id",
             None,
         );
     };
     let target = ReplaceTarget {
         slug,
-        created_at: target_created,
+        id: target_id,
     };
     let pipeline = state.pipeline;
     let outcome =

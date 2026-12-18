@@ -527,6 +527,7 @@ mod tests {
     #[test]
     fn web_markdown_strips_unicode() {
         let web = WebRecord {
+            id: 0,
             slug: "my-post".to_string(),
             url: "https://example.com/my-post".to_string(),
             title: "A “curly” title—2026".to_string(),
@@ -542,6 +543,7 @@ mod tests {
     #[test]
     fn web_markdown_shape() {
         let web = WebRecord {
+            id: 0,
             slug: "my-post".to_string(),
             url: "https://example.com/my-post".to_string(),
             title: "My Post".to_string(),

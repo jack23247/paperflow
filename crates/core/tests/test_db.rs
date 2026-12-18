@@ -9,8 +9,11 @@ fn temp_db() -> (tempfile::TempDir, Database) {
     (dir, db)
 }
 
+// The id is assigned by the insert; a record built here carries 0 until the
+// caller stamps it back (see `Database::insert_paper`).
 fn paper(slug: &str, created_at: &str) -> PaperRecord {
     PaperRecord {
+        id: 0,
         slug: slug.to_string(),
         title: format!("Title {slug}"),
         authors: "A Author".to_string(),
@@ -24,6 +27,7 @@ fn paper(slug: &str, created_at: &str) -> PaperRecord {
 
 fn web(slug: &str, url: &str, created_at: &str) -> WebRecord {
     WebRecord {
+        id: 0,
         slug: slug.to_string(),
         url: url.to_string(),
         title: format!("Web {slug}"),
@@ -34,6 +38,7 @@ fn web(slug: &str, url: &str, created_at: &str) -> WebRecord {
 
 fn document(slug: &str, created_at: &str) -> DocumentRecord {
     DocumentRecord {
+        id: 0,
         slug: slug.to_string(),
         title: format!("Doc {slug}"),
         format: "docx".to_string(),
@@ -45,8 +50,8 @@ fn document(slug: &str, created_at: &str) -> DocumentRecord {
 #[test]
 fn paper_roundtrip_and_summary_flag() {
     let (_dir, db) = temp_db();
-    let record = paper("alpha", "2024-01-01T00:00:00Z");
-    db.insert_paper(&record, true).unwrap();
+    let mut record = paper("alpha", "2024-01-01T00:00:00Z");
+    record.id = db.insert_paper(&record, true).unwrap();
 
     assert_eq!(db.get_paper("alpha").unwrap(), Some(record.clone()));
     let (found, has_summary) = db.get_paper_with_summary("alpha").unwrap().unwrap();
@@ -82,6 +87,32 @@ fn duplicate_slug_is_rejected() {
 }
 
 #[test]
+fn the_row_id_separates_records_that_share_slug_and_timestamp() {
+    // F16: a slug is reused as soon as its row is gone, and `created_at`
+    // only distinguishes rows to the second — two successive records can
+    // share both. The AUTOINCREMENT id never collides, and it is what
+    // replacement confirmations are bound to, so a stale confirmation can
+    // never match the newer row.
+    let (_dir, db) = temp_db();
+    let original = paper("note", "2026-12-18T00:00:00Z");
+    let original_id = db.insert_paper(&original, false).unwrap();
+    assert!(db.delete_paper("note").unwrap());
+
+    // The successor collides on slug and timestamp — the same second.
+    let successor = PaperRecord {
+        title: "A different note".to_string(),
+        ..original
+    };
+    let successor_id = db.insert_paper(&successor, false).unwrap();
+    assert_ne!(original_id, successor_id, "AUTOINCREMENT never reuses ids");
+
+    let row = db.get_paper("note").unwrap().unwrap();
+    assert_eq!(row.id, successor_id);
+    assert_eq!(row.created_at, "2026-12-18T00:00:00Z");
+    assert_eq!(row.title, "A different note");
+}
+
+#[test]
 fn find_by_doi_ignores_empty() {
     let (_dir, db) = temp_db();
     assert!(db.find_paper_by_doi("").unwrap().is_none());
@@ -107,8 +138,8 @@ fn rename_and_delete_paper() {
 #[test]
 fn web_article_roundtrip() {
     let (_dir, db) = temp_db();
-    let record = web("post", "https://example.com/post", "2024-06-01T00:00:00Z");
-    db.insert_web_article(&record).unwrap();
+    let mut record = web("post", "https://example.com/post", "2024-06-01T00:00:00Z");
+    record.id = db.insert_web_article(&record).unwrap();
 
     assert_eq!(db.get_web("post").unwrap(), Some(record.clone()));
     assert_eq!(
@@ -136,8 +167,8 @@ fn duplicate_web_url_is_rejected() {
 #[test]
 fn document_roundtrip_and_listing() {
     let (_dir, db) = temp_db();
-    let record = document("notes", "2024-06-01T00:00:00Z");
-    db.insert_document(&record).unwrap();
+    let mut record = document("notes", "2024-06-01T00:00:00Z");
+    record.id = db.insert_document(&record).unwrap();
 
     assert_eq!(db.get_document("notes").unwrap(), Some(record.clone()));
     assert_eq!(db.get_document("missing").unwrap(), None);
