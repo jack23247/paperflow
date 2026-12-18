@@ -601,12 +601,8 @@ impl Pipeline {
                 self.db.insert_paper(&paper, has_summary)?;
                 // The digest is recorded with the row: publishing without one
                 // would silently disable dedup for this paper.
-                self.db.record_digest(
-                    DigestKind::Paper,
-                    &digest,
-                    &slug,
-                    &paper.created_at,
-                )?;
+                self.db
+                    .record_digest(DigestKind::Paper, &digest, &slug, &paper.created_at)?;
                 let papers_dir = work.join("static").join("src").join("papers");
                 fs::create_dir_all(&papers_dir)?;
                 fs::write(
