@@ -16,6 +16,12 @@
 //!   between the renames is completed (or discarded) deterministically by
 //!   [`BookCoordinator::new`] at startup, so the reader is never served a
 //!   half-written `book/` directory nor left without one;
+//! * a failed compensation or a failed recovery never discards the retained
+//!   previous generation: the marker and the retained copies survive,
+//!   publication is blocked until the backend restarts and the recovery
+//!   succeeds, and a startup whose recovery fails blocks publication for
+//!   the same reason — losing the retained copy is always worse than a
+//!   paused pipeline;
 //! * builds run the in-process zero-JS site generator
 //!   ([`crate::sitegen::SiteGenerator`]), which emits every page with a
 //!   static `Hub` link back to `toc.html` — no subprocess, no JavaScript.
@@ -23,6 +29,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use paperflow_core::config::Settings;
 use thiserror::Error;
@@ -143,6 +150,12 @@ fn replace_section(content: &str, start: &str, end: &str, body: &str, title: &st
 pub struct BookCoordinator {
     settings: Settings,
     work_root: PathBuf,
+    /// Set when a failed compensation or a failed startup recovery left
+    /// publication state that was not fully resolved. While set, every
+    /// [`BookCoordinator::commit`] is refused so no new mutation can build
+    /// on top of — or clean away — the retained copies; only a backend
+    /// restart, which retries the recovery, clears it.
+    publish_blocked: AtomicBool,
 }
 
 impl BookCoordinator {
@@ -156,6 +169,7 @@ impl BookCoordinator {
         let coordinator = Self {
             settings: settings.clone(),
             work_root,
+            publish_blocked: AtomicBool::new(false),
         };
         coordinator.cleanup_orphans();
         coordinator.recover_publication();
@@ -164,6 +178,13 @@ impl BookCoordinator {
 
     pub fn static_dir(&self) -> &Path {
         &self.settings.static_dir
+    }
+
+    /// Whether publication is blocked because a failed compensation or
+    /// recovery left unresolved state on disk. See
+    /// [`BookCoordinator::publish_blocked`].
+    pub fn publication_blocked(&self) -> bool {
+        self.publish_blocked.load(Ordering::SeqCst)
     }
 
     // --- staging ----------------------------------------------------------------
@@ -255,7 +276,19 @@ impl BookCoordinator {
     /// completes deterministically at startup; a failure inside this
     /// function compensates its own half-done swap so the live tree matches
     /// the database the caller is about to roll back.
+    ///
+    /// If the compensation itself cannot restore a component, nothing that
+    /// startup recovery might still need is removed: the marker and the
+    /// retained copies stay on disk, the failure is reported, and every
+    /// later [`BookCoordinator::commit`] is refused until a backend restart
+    /// resolves the state.
     pub fn commit(&self, work: &Path) -> Result<(), BuildError> {
+        if self.publication_blocked() {
+            return Err(BuildError::msg(
+                "publication is blocked: an earlier commit or recovery failed and its \
+                 retained state is unresolved; restart the backend to retry the recovery",
+            ));
+        }
         let staged = work.join("static");
         let staged_src = staged.join("src");
         let staged_book = staged.join("book");
@@ -269,9 +302,17 @@ impl BookCoordinator {
         let publish_old = static_dir.join(PUBLISH_OLD);
         let pending = static_dir.join(PUBLISH_PENDING);
 
+        // The components this commit retired out of the live tree. Only
+        // these may be restored by the compensation: an undeletable
+        // `.publish.old` leftover must never be adopted as a generation.
+        let mut retired: Vec<&str> = Vec::new();
+
         let result = (|| -> io::Result<()> {
             // Recovery owns leftover publication state at startup, but a
-            // commit must never build on top of it.
+            // commit must never build on top of it. Reaching here unblocked
+            // means startup recovery verified the live tree, so anything
+            // left of the publication machinery is debris from a best-effort
+            // cleanup or outside interference — safe to clear.
             remove_any(&publish_new);
             remove_any(&publish_old);
             remove_any(&pending);
@@ -290,17 +331,34 @@ impl BookCoordinator {
 
             // 3. Swap each component: live out to `.publish.old`, the new
             //    copy in. The old generation stays on disk until step 4
-            //    confirms the publication.
+            //    confirms the publication. A non-empty `.publish.old/<part>`
+            //    at this point can only be debris of an older generation
+            //    (this swap has retired nothing yet), so it is cleared
+            //    rather than blocking the rename.
             for part in GENERATION_PARTS {
                 let live = static_dir.join(part);
                 if live.exists() {
                     fs::create_dir_all(&publish_old)?;
+                    remove_any(&publish_old.join(part));
                     fs::rename(&live, publish_old.join(part))?;
+                    retired.push(part);
                 }
                 fs::rename(publish_new.join(part), &live)?;
             }
 
-            // 4. Publication confirmed: the previous generation may go. The
+            // 4. Verify the swapped-in generation is actually in place
+            //    before the backup goes: removing `.publish.old` while a
+            //    component is missing would destroy the only copy of it.
+            for part in GENERATION_PARTS {
+                if !static_dir.join(part).exists() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("{part} is missing after the swap"),
+                    ));
+                }
+            }
+
+            // 5. Publication confirmed: the previous generation may go. The
             //    cleanup is best effort — leftovers are harmless and
             //    recovered at startup.
             remove_any(&publish_old);
@@ -309,21 +367,49 @@ impl BookCoordinator {
             Ok(())
         })();
         if let Err(exc) = result {
-            // Compensate a half-done swap: put every component whose old
-            // generation is still retained back in place, and clear the
-            // publication machinery. The live tree then matches the
-            // database the caller rolls back.
-            for part in GENERATION_PARTS {
+            // Compensate a half-done swap: put every component this commit
+            // retired back in place, and clear the publication machinery.
+            // The live tree then matches the database the caller rolls back.
+            let mut unrestored: Vec<&str> = Vec::new();
+            for &part in &retired {
                 let old_part = publish_old.join(part);
                 if old_part.exists() {
                     remove_any(&static_dir.join(part));
-                    let _ = fs::rename(&old_part, static_dir.join(part));
+                    if let Err(restore) = fs::rename(&old_part, static_dir.join(part)) {
+                        tracing::error!(
+                            "commit rollback could not restore {part} from the retained \
+                             generation: {restore}; the retained copy stays on disk"
+                        );
+                        unrestored.push(part);
+                    }
+                } else {
+                    // Retired, yet the retained copy is gone: the component
+                    // cannot be restored. Block so the state gets attention.
+                    unrestored.push(part);
                 }
+            }
+            // The staged copy of this generation is superseded either way:
+            // the database rolls back to the old generation, so a leftover
+            // new copy must not be recoverable as "complete".
+            for part in GENERATION_PARTS {
                 remove_any(&publish_new.join(part));
             }
-            remove_any(&publish_old);
-            remove_any(&publish_new);
-            remove_any(&pending);
+            if unrestored.is_empty() {
+                remove_any(&publish_old);
+                remove_any(&publish_new);
+                remove_any(&pending);
+            } else {
+                // The retained copies and the marker are the only way a
+                // component can come back: keep them, and block every
+                // later commit until a restart resolves the state.
+                self.publish_blocked.store(true, Ordering::SeqCst);
+                return Err(BuildError::msg(format!(
+                    "committing the book tree failed: {exc} (rollback could not restore \
+                     {}; publication is blocked until the backend restarts and the \
+                     recovery succeeds)",
+                    unrestored.join(", ")
+                )));
+            }
             // A commit failure must surface as a BuildError (the caller rolls
             // the DB change back), not as a raw 500.
             return Err(BuildError::msg(format!(
@@ -345,6 +431,13 @@ impl BookCoordinator {
     /// whose swap never began and is discarded; the live tree is untouched
     /// either way. A `.book.old` from a version before this protocol is
     /// cleaned up so upgraded volumes converge on the new layout.
+    ///
+    /// A recovery that cannot complete — a failed rename, or a component
+    /// still missing afterwards — removes nothing else: the marker and all
+    /// retained copies survive for the next restart to resolve, and
+    /// publication is blocked until then. A `.publish.old` without a marker
+    /// has no provenance and is retained (with a warning) rather than
+    /// silently discarded.
     fn recover_publication(&self) {
         let static_dir = self.static_dir();
         let publish_new = static_dir.join(PUBLISH_NEW);
@@ -353,50 +446,88 @@ impl BookCoordinator {
 
         remove_any(&static_dir.join(LEGACY_OLD_BOOK));
 
-        if !publish_new.exists() {
-            // Nothing staged: a leftover marker or old dir is debris.
-            remove_any(&pending);
-            remove_any(&publish_old);
-            return;
-        }
         if !pending.exists() {
-            // An incomplete copy: the swap never began.
-            if let Err(exc) = fs::remove_dir_all(&publish_new) {
-                tracing::warn!("could not discard the incomplete publication: {exc}");
+            // No marker means no rename of a live component began, so the
+            // live tree is whole and nothing here is needed to repair it.
+            if publish_new.exists() {
+                // An incomplete copy: discard it. If the directory cannot
+                // even be removed, the next commit's startup cleanup retries
+                // and no retained copy is at stake.
+                if let Err(exc) = fs::remove_dir_all(&publish_new) {
+                    tracing::warn!("could not discard the incomplete publication: {exc}");
+                }
             }
-            remove_any(&publish_old);
+            if publish_old.exists() {
+                tracing::warn!(
+                    ".publish.old was retained although no publication marker exists; \
+                     inspect it before deleting it manually"
+                );
+            }
             return;
         }
 
-        // A complete generation with a swap that may be half-done: finish it.
+        // The marker is present: a complete generation with a swap that may
+        // be half-done. Finish it — but stop at the first failure and keep
+        // every copy, so a failed restore can never destroy the retained
+        // generation.
         for part in GENERATION_PARTS {
             let live = static_dir.join(part);
             let new_part = publish_new.join(part);
             let old_part = publish_old.join(part);
             if new_part.exists() {
                 if live.exists() {
+                    // A non-empty `.publish.old/<part>` here can only be
+                    // debris of an older generation: this swap has not
+                    // retired the component yet (its live copy is still in
+                    // place and its new copy still staged). Clearing it keeps
+                    // the rename from failing on ENOTEMPTY.
+                    remove_any(&old_part);
                     if let Err(exc) =
                         fs::create_dir_all(&publish_old).and_then(|_| fs::rename(&live, &old_part))
                     {
-                        tracing::warn!("publication recovery could not retire {part}: {exc}");
-                        continue;
+                        return self.block_publication(&format!(
+                            "publication recovery could not retire {part}: {exc}"
+                        ));
                     }
                 }
                 if let Err(exc) = fs::rename(&new_part, &live) {
-                    tracing::warn!("publication recovery could not publish {part}: {exc}");
+                    return self.block_publication(&format!(
+                        "publication recovery could not publish {part}: {exc}"
+                    ));
                 }
             } else if !live.exists() && old_part.exists() {
                 // Defensive: the component went missing mid-swap with no new
                 // copy staged. Serve the retained previous generation rather
                 // than nothing.
                 if let Err(exc) = fs::rename(&old_part, &live) {
-                    tracing::warn!("publication recovery could not restore {part}: {exc}");
+                    return self.block_publication(&format!(
+                        "publication recovery could not restore {part}: {exc}"
+                    ));
                 }
+            }
+        }
+        // Verify before removing the backup: the swap is only confirmed
+        // once every component is actually in place.
+        for part in GENERATION_PARTS {
+            if !static_dir.join(part).exists() {
+                return self.block_publication(&format!(
+                    "publication recovery left {part} missing after completing the swap"
+                ));
             }
         }
         remove_any(&publish_old);
         remove_any(&publish_new);
         remove_any(&pending);
+    }
+
+    /// Record a failed recovery: keep all publication state on disk and
+    /// refuse every later commit until a restart retries the recovery.
+    fn block_publication(&self, reason: &str) {
+        tracing::error!(
+            "{reason}; the marker and the retained generation are kept on disk and \
+             publication is blocked until the backend restarts and the recovery succeeds"
+        );
+        self.publish_blocked.store(true, Ordering::SeqCst);
     }
 }
 

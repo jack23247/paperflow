@@ -1,83 +1,103 @@
 # Paperflow repository audit
 
-**Verdict: Good architectural foundations, but I would fix the data-integrity issues before trusting it with an irreplaceable library.**
+Reviewed 18 December 2026 at [c818c74](https://github.com/jack23247/paperflow/commit/c818c74e17b9f01bcaa34234d57f327c298e35c7). The [first review](https://github.com/jack23247/paperflow/commit/a7dc9fc4638243f721b4938188dc777c945a1987) provides the baseline.
 
-Reviewed [jack23247/paperflow](https://github.com/jack23247/paperflow/tree/main) at commit [`a7dc9fc`](https://github.com/jack23247/paperflow/commit/a7dc9fc4638243f721b4938188dc777c945a1987).
+**F10 is fixed** (recovery failures now retain all copies and block publication until a restart resolves them). **F09 remains the top priority**: a process exit before the publication marker can leave SQLite ahead of the published files. Keep independent backups of the entire storage directory and verify restoration with the stack stopped.
 
-This was a static source review focused on ingestion, persistence, background processing, deployment configuration and relevant tests. Git access failed due to a certificate error, so I inspected the source through GitHub. I couldn't run the test suite or dependency scanners.
+This was a static review of ingestion, publication, queue handling, deployment defaults and relevant tests. The failure scenarios below follow from the code. They were not reproduced at runtime. The review did not run Cargo, dependency scans, Docker builds or fault injection.
 
-> **Update (2026-12-18).** F01, F02, F03, F04, F05, F06 and F08 have been fixed and were removed from this document; their IDs are retired, not reused. F07 is partially addressed (startup warnings only). What remains: the residual half of F07.
+## Previous findings
 
-## 1. Findings
+Six original failure modes appear resolved in the reviewed source. F01 and F07 remain partially addressed. F09, F10 and F12 describe the remaining publication risks under F01.
 
-| ID | Severity | Finding |
-|---|---|---|
-| F07 | 🟠 Medium | Default deployment permits unauthenticated management (partially addressed) |
+| ID | Status | Evidence |
+| --- | --- | --- |
+| F01 | Fixed | Publication retains the old generation; restart recovery finishes interrupted swaps and, on any recovery failure, retains all copies and blocks publication until a restart resolves the state (F10). |
+| F02 | Fixed for ordinary failures | [Replacement tests](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/tests/orchestrator.rs#L601-L730) cover extraction, fetch and conversion failures before the old item is removed. See F09 and F11 for distinct risks. |
+| F03 | Fixed | [All three pipelines](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/tests/orchestrator.rs#L513-L575) stage before changing records or digests. |
+| F04 | Fixed | [Workers claim only queued jobs](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/core/src/db.rs#L507-L562). The API stores bytes while the job is preparing. |
+| F05 | Fixed | [Publication](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L272-L301) copies to a hidden directory on the destination filesystem before renaming. |
+| F06 | Fixed | [Rejected uploads](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/api.rs#L1110-L1144) enter a terminal failure state and cannot be claimed. History retention is tracked in F14. |
+| F07 | Partial | The reader and bot warn about open access. Defaults remain permissive. |
+| F08 | Fixed | The README distinguishes Rust PDF extraction from converter capabilities and queued browser uploads from synchronous requests. |
 
-### F07 — Management is open by default
+## High severity
 
-[Access control documentation](https://github.com/jack23247/paperflow/tree/main#access-control) · [Configuration](https://github.com/jack23247/paperflow/tree/main#configuration)
+### F10 — Failed recovery can discard the retained generation
 
-The documented defaults leave management credentials empty. The Telegram bot also permits all users when its allowlist is empty.
+[Commit rollback](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L310-L330) ignores the result of restoring an old component. [Startup recovery](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L348-L400) logs rename errors and continues. Both paths subsequently remove recovery directories and the marker. If a rename fails but cleanup succeeds, the only usable copy of a component can disappear.
 
-This may be acceptable for a trusted, isolated personal deployment. It is an unsafe default for an instance exposed beyond that boundary.
+**Fix first.** Propagate recovery errors, preserve the marker and all remaining copies, and block further publication until recovery succeeds. Verify that both live components belong to the intended generation before removing backups.
 
-> **Partially addressed.** Both processes now emit a prominent startup warning when management is unauthenticated or the Telegram allowlist is empty. The default remains open by design; the opt-in hardening below is still outstanding.
+**Regression test.** Force the restore rename to fail after moving the live source aside. Assert that the backup and marker survive, a new mutation cannot clear them, and a second restart after the fault clears restores a complete generation. Repeat for the book and for in-process rollback.
 
-**Recommended fix**
+**Fixed.** Startup recovery and commit compensation now stop at the first failure, keep the marker and every retained copy, and set a `publication_blocked` flag that refuses all later commits until a restart retries the recovery. Both live components are verified in place before backups are removed, compensation restores only the components the commit actually retired, and retirement clears older debris instead of failing on it. `failed_recovery_retains_the_state_and_blocks_until_restart` covers the sabotage-then-restart cycle. The in-process compensation path shares the same `block_publication` logic but has no deterministic filesystem-fault injection point short of a test seam; it is covered by the startup-recovery test and code review.
 
-- Require explicit opt-in for unauthenticated management. *(deferred — breaking change for existing deployments)*
-- Emit a prominent startup warning when authentication is disabled. *(done)*
-- Require an explicit Telegram allowlist or an explicit public-access setting. *(warning only; enforcement deferred)*
-- Document HTTPS deployment and the intended trust boundary. *(partially documented in the access-control section)*
+### F09 — SQLite changes can survive an interrupted publication
 
-## 2. What the repository does well
+The [web replacement path](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/orchestrator.rs#L904-L935) deletes the old row and inserts the new one before the build. The [publication marker](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L272-L301) appears only after both trees have been copied. Termination in between skips application rollback. SQLite can describe a new article while the reader still serves the old one. [Startup checks](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/orchestrator.rs#L414-L440) inspect the book and fingerprints without reconciling records, digests and source files.
 
-| Area | Assessment |
-|---|---|
-| Architecture | Clear separation between API, shared core, bot, converter and reader |
-| Technology choices | Rust, SQLite and static HTML are appropriate for the intended workload |
-| Reader design | Strong focus on constrained devices and zero-JavaScript compatibility |
-| AI integration | Optional processing, graceful degradation and disclosure of modified content |
-| Deduplication | Combining content digests with DOI and URL identity is sensible |
-| Testing | Substantial integration coverage of ordinary failures and rollback behavior |
-| Documentation | Detailed requirements and operational instructions |
-| Deployment | Internal converter and read-only reader are sound design choices |
+**Fix.** Persist a generation ID and recovery intent before changing live state. Group related SQLite mutations in a transaction. Record enough information to finish or reverse interrupted publication on restart. Make recovery safe to repeat and complete it before accepting writes.
 
-The project has a coherent purpose. I would retain its architecture and avoid a wholesale rewrite.
+**Regression test.** Stop a subprocess after deleting the old row, after inserting the replacement, before marking publication and between component swaps. Restart twice at each point. Assert that records, digests, Markdown, navigation and HTML agree on one complete generation.
 
-## 3. Testing gaps
+## Medium severity
 
-The repository already has meaningful tests in [orchestrator.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/orchestrator.rs), [api_contract.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/api_contract.rs) and [site_coord.rs](https://github.com/jack23247/paperflow/blob/main/crates/api/tests/site_coord.rs).
+### F07 — Management and Telegram access remain open by default
 
-The failure-injection cases from the original list are all covered now: the
-staging-retry, worker-claim-race, queue-capacity and replacement-failure cases
-by the fixes to F03, F04, F06 and F02, and the publication cases (disk-full or
-termination during publication, cross-filesystem publication) by the
-generation-based commit and its startup-recovery tests. What is still worth
-adding is a broader harness for the remaining persistence boundaries.
+The [reader](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/reader/nginx/entrypoint.sh#L28-L49) warns when credentials are missing. [Compose](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/reader/docker-compose.yml#L48) publishes the reader without a loopback restriction. The [optional bot](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/bot/src/main.rs#L33-L42) warns when the allowlist is empty. Anyone who can reach an unprotected management interface can change the library.
 
-## 4. Recommended remediation order
+**Recommendation.** Require credentials or an explicit opt-in to open management. Require an allowlist or explicit public mode when enabling the bot. Document the trusted-network assumption and HTTPS setup.
 
-| Priority | Work | Effort |
-|---|---|---|
-| P1 | Harden deployment defaults (residual half of F07) | Small |
-| P2 | Add database/filesystem reconciliation | Medium |
+**Regression test.** Check empty and partial credentials, authenticated management, public reading, and disallowed Telegram messages and button presses.
 
-## 5. Overall assessment
+### F11 — A stale replacement can overwrite a different item
 
-| Category | Rating |
-|---|---|
-| Architecture | Good |
-| Code organization | Good |
-| Maintainability | Good |
-| Test design | Good, with important failure-path gaps |
-| Data integrity | Needs substantial improvement |
-| Deployment defaults | Needs hardening |
-| Production readiness | Limited |
+The [stash](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/stash.rs#L24-L36) records a slug. The [document handler](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/api.rs#L1769-L1785) passes the route slug to the pipeline. The [pipeline](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/orchestrator.rs#L1134-L1175) permits reuse of that slug. If a user leaves a duplicate confirmation open while the original is deleted and its slug reused, confirming can replace the newer item.
 
-**The biggest issue is the consistency boundary between SQLite, Markdown sources and the generated book.** Paperflow maintains three representations of the library, but its rollback mechanisms do not reliably coordinate all three.
+**Fix.** Bind confirmations and queued replacements to a stable record ID and revision. Check the target against the stored identity under the write lock immediately before mutation. Reject stale confirmations with HTTP 409.
 
-I would prioritize fixing that boundary before adding more ingestion formats or AI features.
+**Regression test.** Confirm a replacement after deleting the original and creating a different item at the same slug. Verify that the newer item and digest survive. Repeat with a delayed paper job and an article refresh.
 
-This review did not include runtime verification, a dependency vulnerability scan, or a comprehensive security assessment of the web fetcher, document parser and HTML renderer. No repository files were modified.
+### F12 — Readers can encounter a missing book during publication
+
+[Two successive renames](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L289-L301) move the live directory aside and install the new one. Between them the live path is absent. A reader can see a transient error even when publication succeeds.
+
+**Fix.** Prepare immutable generations and atomically switch a single reference on the serving filesystem. Keep the prior generation until verification succeeds.
+
+**Regression test.** Pause between the two operations while repeatedly requesting an unchanged page through nginx. Every response should contain a complete page and return HTTP 200.
+
+### F13 — Rollback can restore an outdated record
+
+[Web deletion](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/orchestrator.rs#L949-L970) reads the article before acquiring the write lock. A rename can finish between the read and lock acquisition. If deletion then fails during the build, rollback can restore the earlier title.
+
+**Fix.** Take rollback snapshots under the same lock as the mutation. Check equivalent paper and document paths. Keep expensive fetching and conversion outside the lock.
+
+**Regression test.** Use a synchronization barrier to interleave a rename and a failing delete. Verify that the title from the successful rename survives in SQLite and the reader.
+
+## Low severity
+
+### F14 — Terminal ingestion jobs can accumulate
+
+The reviewed [job lifecycle](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/core/src/db.rs#L507-L610) retains failed, abandoned and completed jobs. No pruning path was apparent in the reviewed module. Rejected submissions also create history.
+
+**Recommendation.** Choose a configurable retention window or count limit for terminal jobs. Test that pruning preserves active jobs and recent status pages.
+
+### F15 — The README overstates publication guarantees
+
+The [persistence section](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/README.md#persistence-and-maintenance) describes every publish as crash-safe. F09 and F10 limit that guarantee.
+
+**Suggested wording**
+
+> Paperflow stages a complete generation on the destination filesystem and attempts to finish interrupted directory swaps on startup. A crash can leave database records and published files out of sync. Keep regular backups of the entire storage directory.
+
+Review this wording again after the recovery tests pass.
+
+## Verification priorities
+
+1. Preserve recovery data when restoration fails and test repeated recovery.
+2. Exercise database and filesystem recovery together with process termination at each publication phase.
+3. Test stale confirmations, concurrent edits and continuous reader access.
+4. Verify deployment defaults and job retention against the chosen operating policy.
+
+Existing [publication recovery tests](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/tests/site_coord.rs#L309-L420) cover interrupted swaps and incomplete copies. The next tests should also force errors during recovery itself.

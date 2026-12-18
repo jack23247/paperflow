@@ -399,24 +399,99 @@ fn recovery_discards_an_unmarked_partial_copy() {
 }
 
 #[test]
-fn recovery_removes_legacy_and_debris_state() {
+fn recovery_cleans_state_after_a_confirmed_swap() {
+    // The crash window inside a commit's final cleanup: the swap finished
+    // (nothing staged, the live tree is the new generation) but the marker
+    // and the backup survived. Recovery verifies the live tree and clears
+    // the debris; the legacy `.book.old` of older versions goes too.
     let h = coord_harness();
     let settings = &h.settings;
     let static_dir = &settings.static_dir;
     seed_part(static_dir, "src", "live-src");
-    // A backup from a version before the generation protocol …
+    seed_part(static_dir, "book", "live-book");
     fs::create_dir_all(static_dir.join(".book.old")).unwrap();
     fs::write(static_dir.join(".book.old").join("index.html"), "x").unwrap();
-    // … plus debris a crash could leave without a staged generation.
     fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
     fs::create_dir_all(static_dir.join(".publish.old")).unwrap();
 
-    let _coord = BookCoordinator::new(settings).unwrap();
+    let coord = BookCoordinator::new(settings).unwrap();
 
+    assert!(!coord.publication_blocked());
     assert!(!static_dir.join(".book.old").exists());
     assert!(!static_dir.join(".publish.pending").exists());
     assert!(!static_dir.join(".publish.old").exists());
     assert_eq!(marker_of(static_dir, "src"), "live-src");
+}
+
+#[test]
+fn recovery_retains_an_unmarked_old_generation() {
+    // A `.publish.old` without a marker has no provenance: no swap can be
+    // attributed to it, so recovery keeps it (with a warning) instead of
+    // silently discarding a possibly-needed generation. Publication stays
+    // unblocked — the live tree is untouched and whole.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "live-src");
+    seed_part(static_dir, "book", "live-book");
+    let publish_old = static_dir.join(".publish.old");
+    seed_part(&publish_old, "book", "mystery-book");
+
+    let coord = BookCoordinator::new(settings).unwrap();
+
+    assert!(!coord.publication_blocked());
+    assert_eq!(marker_of(&publish_old, "book"), "mystery-book");
+    assert_eq!(marker_of(static_dir, "src"), "live-src");
+}
+
+#[test]
+fn failed_recovery_retains_the_state_and_blocks_until_restart() {
+    // Sabotage: `.publish.old` exists as a plain file, so recovery cannot
+    // create the retirement directory. The recovery must fail *without*
+    // discarding anything — the marker, the retained copies and the live
+    // tree all survive — and block every later commit. After the obstacle
+    // is cleared, a restart completes the interrupted swap.
+    let h = coord_harness();
+    let settings = &h.settings;
+    let static_dir = &settings.static_dir;
+    seed_part(static_dir, "src", "old-src");
+    seed_part(static_dir, "book", "old-book");
+    let publish_new = static_dir.join(".publish.new");
+    seed_part(&publish_new, "src", "new-src");
+    seed_part(&publish_new, "book", "new-book");
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+    fs::write(static_dir.join(".publish.old"), "not a directory").unwrap();
+
+    let coord = BookCoordinator::new(settings).unwrap();
+    assert!(
+        coord.publication_blocked(),
+        "a failed recovery must block publication"
+    );
+    // Nothing was discarded: the marker, the sabotage and both staged
+    // generations are all still on disk for the next restart.
+    assert!(static_dir.join(".publish.pending").exists());
+    assert!(static_dir.join(".publish.old").is_file());
+    assert!(publish_new.join("src").join("marker.txt").is_file());
+    assert_eq!(marker_of(static_dir, "src"), "old-src");
+    assert_eq!(marker_of(static_dir, "book"), "old-book");
+
+    // While blocked, no commit may run — not even one that would clean the
+    // retained state away.
+    let work = coord.stage().unwrap();
+    coord.build(&work, None).unwrap();
+    let err = coord.commit(&work).unwrap_err();
+    assert!(err.0.contains("blocked"), "unexpected error: {}", err.0);
+    assert!(static_dir.join(".publish.pending").exists());
+
+    // Clear the obstacle and restart: recovery now completes the swap.
+    fs::remove_file(static_dir.join(".publish.old")).unwrap();
+    let coord2 = BookCoordinator::new(settings).unwrap();
+    assert!(!coord2.publication_blocked());
+    assert_eq!(marker_of(static_dir, "src"), "new-src");
+    assert_eq!(marker_of(static_dir, "book"), "new-book");
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(!static_dir.join(name).exists(), "{name} must be cleaned up");
+    }
 }
 
 #[test]
