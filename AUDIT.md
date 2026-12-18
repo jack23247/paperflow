@@ -82,6 +82,8 @@ Startup preserves an unmarked `.publish.old` directory and advises manual inspec
 
 **Fix and verification.** Move unexpected backups to a unique quarantine path outside automatic cleanup and log that path. Start with an unmarked backup, publish twice and verify that the quarantined contents remain unchanged.
 
+**Fixed.** Recovery no longer retains an unattributable `.publish.old` in place: it is moved by rename to `static/.quarantine/publish-old-<utc stamp>` (a counter breaks stamp collisions), a path outside the `.publish.*` namespace every commit clears — so the backup outlives any number of later publications — and the destination is logged for the operator. The quarantine root is skipped when staging and is never served (the reader's root is `book/`). A failed quarantine keeps the backup in place and blocks publication, because the next commit would otherwise delete it as debris. The acceptance test runs as specified: a seeded unmarked backup survives two full publications with its contents unchanged (`recovery_quarantines_an_unmarked_old_generation`).
+
 ## Earlier findings
 
 | ID | Status at 682ca49 | Evidence or decision |

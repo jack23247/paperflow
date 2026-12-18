@@ -424,24 +424,56 @@ fn recovery_cleans_state_after_a_confirmed_swap() {
 }
 
 #[test]
-fn recovery_retains_an_unmarked_old_generation() {
+fn recovery_quarantines_an_unmarked_old_generation() {
     // A `.publish.old` without a marker has no provenance: no swap can be
-    // attributed to it, so recovery keeps it (with a warning) instead of
-    // silently discarding a possibly-needed generation. Publication stays
-    // unblocked — the live tree is untouched and whole.
+    // attributed to it, so recovery does not adopt it as generation state.
+    // It may still hold the only copy of something needed, though, so it
+    // is moved to a unique quarantine path outside the `.publish.*`
+    // namespace every commit clears — never silently discarded, and never
+    // deleted by a later publication. Publication stays unblocked: the
+    // live tree is untouched and whole.
     let h = coord_harness();
     let settings = &h.settings;
     let static_dir = &settings.static_dir;
     seed_part(static_dir, "src", "live-src");
     seed_part(static_dir, "book", "live-book");
-    let publish_old = static_dir.join(".publish.old");
-    seed_part(&publish_old, "book", "mystery-book");
+    seed_part(&static_dir.join(".publish.old"), "book", "mystery-book");
 
     let coord = BookCoordinator::new(settings).unwrap();
 
     assert!(!coord.publication_blocked());
-    assert_eq!(marker_of(&publish_old, "book"), "mystery-book");
+    assert!(!static_dir.join(".publish.old").exists());
     assert_eq!(marker_of(static_dir, "src"), "live-src");
+    let quarantined = quarantined_dir(static_dir);
+    assert_eq!(marker_of(&quarantined, "book"), "mystery-book");
+
+    // Two full publications: the quarantined backup survives both, and
+    // nothing else reappears under the publication machinery's names.
+    for _ in 0..2 {
+        let work = coord.stage().unwrap();
+        coord.build(&work, None).unwrap();
+        coord.commit(&work).unwrap();
+    }
+    assert_eq!(marker_of(&quarantined, "book"), "mystery-book");
+    for name in [".publish.new", ".publish.old", ".publish.pending"] {
+        assert!(!static_dir.join(name).exists(), "{name} must be cleaned up");
+    }
+}
+
+/// The single entry of the quarantine area, panicking if there is not
+/// exactly one.
+fn quarantined_dir(static_dir: &Path) -> std::path::PathBuf {
+    let quarantine = static_dir.join(".quarantine");
+    let entries: Vec<std::path::PathBuf> = fs::read_dir(&quarantine)
+        .unwrap_or_else(|e| panic!("read {}: {e}", quarantine.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one quarantined backup: {entries:?}"
+    );
+    entries.into_iter().next().unwrap()
 }
 
 #[test]

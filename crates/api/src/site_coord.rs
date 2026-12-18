@@ -68,18 +68,24 @@ const PUBLISH_PENDING: &str = ".publish.pending";
 /// The legacy backup name kept by versions before this protocol; cleaned up
 /// on startup so upgraded volumes converge on the new layout.
 const LEGACY_OLD_BOOK: &str = ".book.old";
+/// Where an unattributable `.publish.old` (one that survived startup
+/// without a marker) is moved: a unique directory per backup, outside the
+/// `.publish.*` namespace the commit cleans up, so it outlives every later
+/// publication until an operator inspects and deletes it.
+const QUARANTINE: &str = ".quarantine";
 
 /// The trees that make up one generation, in swap order.
 const GENERATION_PARTS: [&str; 2] = ["src", "book"];
 
 /// Top-level names a staging copy must not carry: build outputs and the
 /// publication machinery itself.
-const STAGE_SKIP: [&str; 5] = [
+const STAGE_SKIP: [&str; 6] = [
     "book",
     LEGACY_OLD_BOOK,
     PUBLISH_NEW,
     PUBLISH_OLD,
     PUBLISH_PENDING,
+    QUARANTINE,
 ];
 
 /// Raised when site generation or the commit fails; the live tree is untouched.
@@ -545,6 +551,38 @@ impl BookCoordinator {
         Ok(())
     }
 
+    /// Move an unattributable `.publish.old` into the quarantine area.
+    ///
+    /// The target is unique per backup (`publish-old-<utc stamp>` with a
+    /// counter on collision) and lives outside the `.publish.*` namespace
+    /// every commit clears, so the quarantined generation survives as many
+    /// later publications as it likes until an operator inspects it. The
+    /// move is a rename within the static directory, so it stays on the
+    /// destination filesystem.
+    fn quarantine_unmarked_backup(&self) -> io::Result<PathBuf> {
+        let static_dir = self.static_dir();
+        let quarantine_root = static_dir.join(QUARANTINE);
+        // Colons would be legal but hostile in a shell; the stamp keeps
+        // the ISO-8601 shape otherwise.
+        let stamp = paperflow_core::timeutil::utc_now_iso().replace(':', "-");
+        let mut suffix = 0;
+        let target = loop {
+            let name = if suffix == 0 {
+                format!("publish-old-{stamp}")
+            } else {
+                format!("publish-old-{stamp}-{suffix}")
+            };
+            let candidate = quarantine_root.join(name);
+            if fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        fs::create_dir_all(&quarantine_root)?;
+        fs::rename(static_dir.join(PUBLISH_OLD), &target)?;
+        Ok(target)
+    }
+
     /// Complete or discard a publication the previous process left
     /// half-done.
     ///
@@ -561,8 +599,8 @@ impl BookCoordinator {
     /// still missing afterwards — removes nothing else: the marker and all
     /// retained copies survive for the next restart to resolve, and
     /// publication is blocked until then. A `.publish.old` without a marker
-    /// has no provenance and is retained (with a warning) rather than
-    /// silently discarded.
+    /// has no provenance and is quarantined (with a warning) rather than
+    /// silently discarded or left where a later commit would clean it away.
     ///
     /// `rolling_back` is the journal's rollback intent (see
     /// [`BookCoordinator::new_with_journal`]): with it, a retained marker
@@ -595,10 +633,27 @@ impl BookCoordinator {
                 }
             }
             if publish_old.exists() {
-                tracing::warn!(
-                    ".publish.old was retained although no publication marker exists; \
-                     inspect it before deleting it manually"
-                );
+                // An unattributable backup: no rename can be credited to
+                // it, so it is not generation state — but it may hold the
+                // only copy of something an operator needs. Quarantine it
+                // somewhere the commit's `.publish.*` cleanup never
+                // reaches, so it outlives every later publication.
+                match self.quarantine_unmarked_backup() {
+                    Ok(target) => tracing::warn!(
+                        ".publish.old was retained although no publication \
+                         marker exists; quarantined to {} — inspect it, then \
+                         delete it manually",
+                        target.display()
+                    ),
+                    Err(exc) => {
+                        // It stays in place, and the block keeps commits
+                        // from deleting it as debris.
+                        return self.block_publication(&format!(
+                            "publication recovery could not quarantine the \
+                             unmarked {PUBLISH_OLD}: {exc}"
+                        ));
+                    }
+                }
             }
             return;
         }

@@ -505,7 +505,10 @@ item whose files never landed — but keep regular backups of the entire
 absent between its two renames (microseconds in practice), so a reader
 requesting exactly then may see a transient error page. The `.publish.*`
 entries are internal: they exist only for the moments of a publish, are never
-served, and can be deleted while the stack is down.
+served, and can be deleted while the stack is down. A `.publish.old` found at
+startup without its completion marker has no attributable publication; it is
+moved to `storage/static/.quarantine/` (logged, never served, never cleaned up
+automatically) — inspect it, then delete it manually.
 
 Two things in `storage/static` are owned by the image rather than by you, and
 are re-synced from it on every boot: `theme/` (the stylesheet and the vendored
