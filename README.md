@@ -487,10 +487,17 @@ filesystem (`storage/static/.publish.new`), marks it complete, then swaps each
 tree into place with directory renames while the previous generation waits in
 `.publish.old`; interrupted swaps are finished (or, for an unfinished copy,
 discarded) deterministically when the backend starts, and a failed recovery
-retains all copies and blocks publishing until a restart resolves it. A crash
-can still leave database records and published files out of sync — keep regular
-backups of the entire `storage` directory. During a publish, a component is
-briefly absent between its two renames (microseconds in practice), so a reader
+retains all copies and blocks publishing until a restart resolves it. A
+publication that mutates the database also journals a snapshot of the record
+tables before its first mutation, and startup reconciles the journal against
+the filesystem evidence before accepting any write: with the publication
+marker present the interrupted swap is completed and the journal resolved
+(database and files agree on the new generation); without it no swap began,
+so the journal's snapshot is restored and the database goes back to where the
+files are. A crash therefore cannot leave the records describing an
+item whose files never landed — but keep regular backups of the entire
+`storage` directory regardless. During a publish, a component is briefly
+absent between its two renames (microseconds in practice), so a reader
 requesting exactly then may see a transient error page. The `.publish.*`
 entries are internal: they exist only for the moments of a publish, are never
 served, and can be deleted while the stack is down.

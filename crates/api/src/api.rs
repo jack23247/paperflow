@@ -84,7 +84,8 @@ use crate::ai::AiPanel;
 use crate::converter::ConverterClient;
 use crate::ingest_jobs::{IngestQueue, KIND_PAPER};
 use crate::orchestrator::{
-    digest_hex, DocumentError, Pipeline, PipelineError, ReplaceTarget, WebFetcher,
+    digest_hex, reconcile_publication, DocumentError, Pipeline, PipelineError, ReplaceTarget,
+    WebFetcher,
 };
 use crate::site_coord::{BookCoordinator, BuildError};
 use crate::stash::UploadStash;
@@ -922,6 +923,10 @@ pub fn create_app(
     let db = Arc::new(Database::open(&settings.data_dir.join("paperflow.db"))?);
     // BookCoordinator::new also wipes stale work dirs (spec: restart drops work).
     let coordinator = BookCoordinator::new(&settings)?;
+    // A publication the previous process left between the database and the
+    // files is reconciled here — before any write is accepted (the initial
+    // book build and the worker both come later).
+    reconcile_publication(&db, &coordinator);
     let converter = converter.unwrap_or_else(|| Arc::new(ConverterClient::new(&settings)));
     let pipeline = match web_fetcher {
         Some(fetcher) => Arc::new(Pipeline::with_components(

@@ -27,6 +27,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sql(#[from] rusqlite::Error),
+    #[error("publication journal payload is malformed: {0}")]
+    MalformedJournal(String),
 }
 
 const SCHEMA: &str = r#"
@@ -114,6 +116,19 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
     finished_at TEXT NOT NULL DEFAULT '',
     result_slug TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL DEFAULT ''
+);
+
+-- Additive (crash-safe publication): a single-row write-ahead journal. A
+-- pipeline operation snapshots the record tables here before its first
+-- mutation; a crash mid-publication is reconciled at startup — the snapshot
+-- is restored (the live tree is still the previous generation) or the row is
+-- resolved (the interrupted swap was completed) — before any write is
+-- accepted. Existing volumes gain the table on next open.
+CREATE TABLE IF NOT EXISTS publication_journal (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    op TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload TEXT NOT NULL
 );
 "#;
 
@@ -626,6 +641,214 @@ impl Database {
             params![cutoff],
         )?)
     }
+
+    // --- Publication journal ---------------------------------------------------------
+
+    /// Snapshot the record tables and journal the snapshot as the pending
+    /// publication, in one transaction.
+    ///
+    /// Call this before the first record mutation of a pipeline operation.
+    /// A crash after that point leaves the journal behind, and startup
+    /// reconciliation either restores the snapshot (no publication marker:
+    /// the live tree is still the previous generation, so the database is
+    /// ahead of the files) or resolves it (marker present: the interrupted
+    /// swap is completed, so database and files agree on the new
+    /// generation). A leftover journal is overwritten by the next operation:
+    /// an operation that failed and rolled back leaves the database exactly
+    /// at its own snapshot, so the next snapshot is equivalent.
+    pub fn begin_publication(&self, op: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let txn = conn.transaction()?;
+        let snapshot = serde_json::json!({
+            "papers": snapshot_rows(&txn, "papers", &PUBLICATION_PAPER_COLUMNS)?,
+            "web_articles": snapshot_rows(&txn, "web_articles", &PUBLICATION_WEB_COLUMNS)?,
+            "documents": snapshot_rows(&txn, "documents", &PUBLICATION_DOCUMENT_COLUMNS)?,
+            "content_digests": snapshot_rows(&txn, "content_digests", &PUBLICATION_DIGEST_COLUMNS)?,
+        });
+        txn.execute(
+            "INSERT OR REPLACE INTO publication_journal (id, op, created_at, payload) \
+             VALUES (1, ?1, ?2, ?3)",
+            params![op, crate::timeutil::utc_now_iso(), snapshot.to_string()],
+        )?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The op label of the pending publication, if the journal holds one.
+    pub fn pending_publication(&self) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT op FROM publication_journal WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Clear the journal: the pending publication is confirmed and needs no
+    /// recovery.
+    pub fn resolve_publication(&self) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM publication_journal WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    /// Restore the journaled snapshot over the record tables and clear the
+    /// journal, in one transaction. No-op when nothing is pending.
+    ///
+    /// This is the crash counterpart of the pipelines' row-by-row rollback:
+    /// where that one restores only the rows an operation touched, this
+    /// replaces whole tables, so a database left torn by a crash mid-mutation
+    /// comes back exactly as it was before the operation began.
+    pub fn revert_publication(&self) -> Result<()> {
+        let mut conn = self.lock();
+        let txn = conn.transaction()?;
+        let payload: Option<String> = txn
+            .query_row(
+                "SELECT payload FROM publication_journal WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = payload {
+            let snapshot: serde_json::Value = serde_json::from_str(&payload)
+                .map_err(|exc| DbError::MalformedJournal(format!("payload: {exc}")))?;
+            restore_table(
+                &txn,
+                "papers",
+                &PUBLICATION_PAPER_COLUMNS,
+                &snapshot["papers"],
+            )?;
+            restore_table(
+                &txn,
+                "web_articles",
+                &PUBLICATION_WEB_COLUMNS,
+                &snapshot["web_articles"],
+            )?;
+            restore_table(
+                &txn,
+                "documents",
+                &PUBLICATION_DOCUMENT_COLUMNS,
+                &snapshot["documents"],
+            )?;
+            restore_table(
+                &txn,
+                "content_digests",
+                &PUBLICATION_DIGEST_COLUMNS,
+                &snapshot["content_digests"],
+            )?;
+            txn.execute("DELETE FROM publication_journal WHERE id = 1", [])?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+}
+
+/// The columns each record table contributes to the publication snapshot,
+/// in snapshot order. `id` is left out on purpose: rows come back with
+/// fresh rowids, and nothing references a record's rowid.
+const PUBLICATION_PAPER_COLUMNS: [&str; 9] = [
+    "slug",
+    "title",
+    "authors",
+    "year",
+    "venue",
+    "doi",
+    "markdown_path",
+    "has_summary",
+    "created_at",
+];
+const PUBLICATION_WEB_COLUMNS: [&str; 5] = ["slug", "url", "title", "markdown_path", "created_at"];
+const PUBLICATION_DOCUMENT_COLUMNS: [&str; 5] =
+    ["slug", "title", "format", "markdown_path", "created_at"];
+const PUBLICATION_DIGEST_COLUMNS: [&str; 4] = ["kind", "sha256", "slug", "created_at"];
+
+/// Every row of one table as JSON value arrays, for the snapshot.
+fn snapshot_rows(
+    txn: &rusqlite::Transaction,
+    table: &str,
+    columns: &[&str],
+) -> Result<Vec<Vec<serde_json::Value>>> {
+    let sql = format!("SELECT {} FROM {table}", columns.join(", "));
+    let mut statement = txn.prepare(&sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            (0..columns.len())
+                .map(|index| row_value_to_json(row, index))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn row_value_to_json(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<serde_json::Value> {
+    Ok(match row.get::<_, rusqlite::types::Value>(index)? {
+        rusqlite::types::Value::Null => serde_json::Value::Null,
+        rusqlite::types::Value::Integer(value) => serde_json::json!(value),
+        rusqlite::types::Value::Real(value) => serde_json::json!(value),
+        rusqlite::types::Value::Text(value) => serde_json::Value::String(value),
+        rusqlite::types::Value::Blob(value) => {
+            serde_json::Value::Array(value.iter().map(|byte| serde_json::json!(byte)).collect())
+        }
+    })
+}
+
+/// Replace one table with the snapshot's rows: delete everything, then
+/// re-insert each row. Runs inside the caller's transaction.
+fn restore_table(
+    txn: &rusqlite::Transaction,
+    table: &str,
+    columns: &[&str],
+    rows: &serde_json::Value,
+) -> Result<()> {
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| DbError::MalformedJournal(format!("{table} rows are not an array")))?;
+    txn.execute(&format!("DELETE FROM {table}"), [])?;
+    let placeholders = (1..=columns.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT INTO {table} ({}) VALUES ({placeholders})",
+        columns.join(", ")
+    );
+    for row in rows {
+        let values = row
+            .as_array()
+            .ok_or_else(|| DbError::MalformedJournal(format!("{table} row is not an array")))?;
+        if values.len() != columns.len() {
+            return Err(DbError::MalformedJournal(format!(
+                "{table} row has {} value(s), expected {}",
+                values.len(),
+                columns.len()
+            )));
+        }
+        let params = values
+            .iter()
+            .map(json_value_to_sql)
+            .collect::<Result<Vec<_>>>()?;
+        txn.execute(&sql, rusqlite::params_from_iter(params))?;
+    }
+    Ok(())
+}
+
+fn json_value_to_sql(value: &serde_json::Value) -> Result<rusqlite::types::Value> {
+    Ok(match value {
+        serde_json::Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+        serde_json::Value::Number(number) => rusqlite::types::Value::Integer(
+            number
+                .as_i64()
+                .ok_or_else(|| DbError::MalformedJournal("non-integer number".to_string()))?,
+        ),
+        serde_json::Value::Null => rusqlite::types::Value::Null,
+        other => {
+            return Err(DbError::MalformedJournal(format!(
+                "unexpected JSON value {other}"
+            )));
+        }
+    })
 }
 
 const INGEST_JOB_COLUMNS: &str =
@@ -910,6 +1133,132 @@ mod tests {
             db.prune_terminal_ingest_jobs("2026-12-08T00:00:00Z")
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn the_publication_journal_snapshots_and_restores_the_record_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+
+        // A small library: one paper with a digest and a summary flag, one
+        // document, one article.
+        let paper = PaperRecord {
+            slug: "some-paper".to_string(),
+            title: "Some Paper".to_string(),
+            authors: "A. Author".to_string(),
+            year: "2024".to_string(),
+            venue: String::new(),
+            doi: "10.1000/x".to_string(),
+            markdown_path: "papers/some-paper.md".to_string(),
+            created_at: "t0".to_string(),
+        };
+        db.insert_paper(&paper, true).unwrap();
+        db.record_digest(DigestKind::Paper, "abc", "some-paper", "t0")
+            .unwrap();
+        let document = DocumentRecord {
+            slug: "some-doc".to_string(),
+            title: "Some Doc".to_string(),
+            format: "md".to_string(),
+            markdown_path: "documents/some-doc.md".to_string(),
+            created_at: "t0".to_string(),
+        };
+        db.insert_document(&document).unwrap();
+        let article = WebRecord {
+            slug: "some-site".to_string(),
+            url: "https://example.com".to_string(),
+            title: "Some Site".to_string(),
+            markdown_path: "web/some-site.md".to_string(),
+            created_at: "t0".to_string(),
+        };
+        db.insert_web_article(&article).unwrap();
+
+        // The journal snapshots the whole library and names the operation.
+        db.begin_publication("test-op").unwrap();
+        assert_eq!(
+            db.pending_publication().unwrap().as_deref(),
+            Some("test-op")
+        );
+
+        // A replacement gone wrong: the paper and its digest are replaced by
+        // another paper, the article is deleted.
+        let replacement = PaperRecord {
+            slug: "other-paper".to_string(),
+            title: "Other Paper".to_string(),
+            ..paper.clone()
+        };
+        db.delete_paper("some-paper").unwrap();
+        db.delete_digests_for(DigestKind::Paper, "some-paper")
+            .unwrap();
+        db.insert_paper(&replacement, false).unwrap();
+        db.record_digest(DigestKind::Paper, "def", "other-paper", "t1")
+            .unwrap();
+        db.delete_web("some-site").unwrap();
+
+        // Reverting puts every table back exactly as it was snapshotted —
+        // including the summary flag and the old digest — and clears the
+        // journal.
+        db.revert_publication().unwrap();
+        assert_eq!(db.pending_publication().unwrap(), None);
+        let (restored, had_summary) = db.get_paper_with_summary("some-paper").unwrap().unwrap();
+        assert_eq!(restored, paper);
+        assert!(had_summary);
+        assert!(db.get_paper("other-paper").unwrap().is_none());
+        assert_eq!(
+            db.find_digest(DigestKind::Paper, "abc").unwrap().as_deref(),
+            Some("some-paper")
+        );
+        assert!(db.find_digest(DigestKind::Paper, "def").unwrap().is_none());
+        assert_eq!(db.get_web("some-site").unwrap(), Some(article));
+        assert_eq!(db.get_document("some-doc").unwrap(), Some(document));
+        // Reverting again is a no-op, not an error.
+        db.revert_publication().unwrap();
+    }
+
+    #[test]
+    fn the_journal_is_resolved_on_success_and_overwritten_when_left_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
+        let paper = PaperRecord {
+            slug: "some-paper".to_string(),
+            title: "Some Paper".to_string(),
+            authors: String::new(),
+            year: String::new(),
+            venue: String::new(),
+            doi: String::new(),
+            markdown_path: "papers/some-paper.md".to_string(),
+            created_at: "t0".to_string(),
+        };
+        db.insert_paper(&paper, false).unwrap();
+
+        // Resolving (the confirmed-publication path) just clears the journal;
+        // the mutations stay.
+        db.begin_publication("op").unwrap();
+        db.rename_paper("some-paper", "New Title").unwrap();
+        db.resolve_publication().unwrap();
+        assert_eq!(db.pending_publication().unwrap(), None);
+        assert_eq!(
+            db.get_paper("some-paper").unwrap().unwrap().title,
+            "New Title"
+        );
+        // Resolving with nothing pending is a no-op.
+        db.resolve_publication().unwrap();
+
+        // A leftover journal is overwritten by the next operation's snapshot:
+        // reverting then restores *that* operation's starting state, not the
+        // older one. This is what makes a failed-and-rolled-back operation
+        // self-healing — its rollback leaves the database at its own snapshot,
+        // so the next operation snapshots the same state and overwriting is a
+        // no-op in effect.
+        db.begin_publication("op-1").unwrap();
+        db.rename_paper("some-paper", "First Title").unwrap();
+        db.begin_publication("op-2").unwrap();
+        db.rename_paper("some-paper", "Second Title").unwrap();
+        db.revert_publication().unwrap();
+        assert_eq!(
+            db.get_paper("some-paper").unwrap().unwrap().title,
+            "First Title",
+            "revert undoes the latest operation only"
         );
     }
 }

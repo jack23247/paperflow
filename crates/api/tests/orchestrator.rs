@@ -18,11 +18,12 @@ use common::{
 };
 use paperflow_api::converter::ConverterClient;
 use paperflow_api::orchestrator::{
-    Cleaner, DocumentError, Pipeline, PipelineError, Repairer, ReplaceTarget, WebFetcher,
+    reconcile_publication, Cleaner, DocumentError, Pipeline, PipelineError, Repairer,
+    ReplaceTarget, WebFetcher,
 };
 use paperflow_api::site_coord::BookCoordinator;
 use paperflow_core::db::Database;
-use paperflow_core::models::{FetchedArticle, PaperMetadata, WebRecord};
+use paperflow_core::models::{DigestKind, FetchedArticle, PaperMetadata, PaperRecord, WebRecord};
 use tempfile::TempDir;
 
 // --- Fakes ------------------------------------------------------------------------
@@ -2327,4 +2328,229 @@ fn document_rename_build_failure_rolls_back_title() {
     assert!(md.starts_with("# sticky-doc\n"), "{md}");
     let last = h.db.last_build().unwrap().unwrap();
     assert_eq!(last.status, "error");
+}
+
+// --- Publication journal (crash consistency) ------------------------------------------------
+
+/// Recursive directory copy, for hand-building a staged generation.
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    if src.is_file() {
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::copy(src, dst).unwrap();
+        return;
+    }
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        copy_tree(&entry.path(), &dst.join(entry.file_name()));
+    }
+}
+
+#[test]
+fn a_crash_between_the_database_and_the_files_is_reverted_on_restart() {
+    // The audit's scenario: a replacement deletes the old row and inserts
+    // the new one *before* the build, and the process dies before the
+    // publication marker is written, so the in-process rollback never runs.
+    // The crash state is the journal snapshot plus the mutated rows, and a
+    // restart puts the database back where the files are.
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &["Edition One", "first body text"],
+        Some("Edition One"),
+        None,
+    );
+    let first = h.pipeline.process_paper(&pdf).unwrap();
+    let slug = first.paper.slug.clone();
+    let digest_before =
+        h.db.digest_of(DigestKind::Paper, &slug)
+            .unwrap()
+            .expect("the published paper has a digest");
+
+    // The crash state: the journaled snapshot and the replacement's
+    // mutations, with no commit and therefore no marker. Simulated with
+    // the same database calls the pipeline makes — an in-process failure
+    // would instead run the compensation.
+    h.db.begin_publication("replace_paper").unwrap();
+    h.db.delete_paper(&slug).unwrap();
+    h.db.delete_digests_for(DigestKind::Paper, &slug).unwrap();
+    let replacement = PaperRecord {
+        slug: slug.clone(),
+        title: "Edition Two".to_string(),
+        authors: String::new(),
+        year: String::new(),
+        venue: String::new(),
+        doi: String::new(),
+        markdown_path: format!("papers/{slug}.md"),
+        created_at: "t-later".to_string(),
+    };
+    h.db.insert_paper(&replacement, false).unwrap();
+    h.db.record_digest(DigestKind::Paper, "second-digest", &slug, "t-later")
+        .unwrap();
+    // The torn state is real: the row at the slug is the replacement, not
+    // the original the live tree still holds …
+    assert_eq!(h.db.get_paper(&slug).unwrap().unwrap().title, "Edition Two");
+
+    // … while the live tree is still the previous generation. A restart:
+    // filesystem recovery finds nothing to finish (no marker — the commit
+    // never began), and the reconciliation reverts the journal.
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    assert!(!coordinator.recovery_saw_marker());
+    reconcile_publication(&h.db, &coordinator);
+
+    // The database is back where the files are.
+    assert!(h.db.pending_publication().unwrap().is_none());
+    let restored = h.db.get_paper(&slug).unwrap().expect("the row is restored");
+    assert_eq!(restored.title, "Edition One");
+    assert_eq!(restored.created_at, first.paper.created_at);
+    assert_eq!(
+        h.db.digest_of(DigestKind::Paper, &slug).unwrap().as_deref(),
+        Some(digest_before.as_str())
+    );
+    assert!(h
+        .db
+        .find_digest(DigestKind::Paper, "second-digest")
+        .unwrap()
+        .is_none());
+
+    // Restart twice: the reconciliation is safe to repeat.
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    reconcile_publication(&h.db, &coordinator);
+    assert!(h.db.get_paper(&slug).unwrap().is_some());
+    assert!(h.db.pending_publication().unwrap().is_none());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_successful_publish_resolves_the_journal() {
+    // The commit's confirmation hook clears the journal inside the critical
+    // section: after a successful publication nothing is pending, so a
+    // later crash can never mistake this generation for an interrupted one.
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &["Published Paper", "some body text"],
+        Some("Published Paper"),
+        None,
+    );
+    h.pipeline.process_paper(&pdf).unwrap();
+    assert!(h.db.pending_publication().unwrap().is_none());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_failed_publish_leaves_the_journal_and_a_restart_clears_it() {
+    // The deterministic build failure (the theme file is missing from the
+    // live tree): the commit fails, the in-process compensation puts the
+    // database and the tree back — and the journal is left pending, which
+    // proves the operation journaled before it mutated. A restart reverts
+    // it to the snapshot (which equals the compensated state), clearing it.
+    let h = paper_harness();
+    fs::remove_file(h.settings.static_dir.join("theme").join("style.css")).unwrap();
+    let pdf = build_pdf(
+        &["Doomed Paper", "some body text"],
+        Some("Doomed Paper"),
+        None,
+    );
+    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    assert!(
+        h.db.pending_publication().unwrap().is_some(),
+        "the operation must journal before its first mutation"
+    );
+    assert!(h.db.list_papers().unwrap().is_empty());
+
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    reconcile_publication(&h.db, &coordinator);
+    assert!(h.db.pending_publication().unwrap().is_none());
+    assert!(h.db.list_papers().unwrap().is_empty());
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_crash_mid_swap_is_resolved_as_published_on_restart() {
+    // The marker survived: startup recovery finishes the interrupted swap,
+    // so the live tree holds the new generation and the database already
+    // describes it. The reconciliation resolves the journal instead of
+    // reverting, and the post-mutation rows stay.
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &["First Paper", "first body text"],
+        Some("First Paper"),
+        None,
+    );
+    let first = h.pipeline.process_paper(&pdf).unwrap();
+
+    // A second operation crashed mid-swap: journal + mutation + a complete
+    // staged generation under `.publish.new` + the marker.
+    h.db.begin_publication("publish_paper").unwrap();
+    let second = PaperRecord {
+        slug: "second-paper".to_string(),
+        title: "Second Paper".to_string(),
+        authors: String::new(),
+        year: String::new(),
+        venue: String::new(),
+        doi: String::new(),
+        markdown_path: "papers/second-paper.md".to_string(),
+        created_at: "t-later".to_string(),
+    };
+    h.db.insert_paper(&second, false).unwrap();
+    let static_dir = &h.settings.static_dir;
+    let publish_new = static_dir.join(".publish.new");
+    copy_tree(&static_dir.join("src"), &publish_new.join("src"));
+    copy_tree(&static_dir.join("book"), &publish_new.join("book"));
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    assert!(coordinator.recovery_saw_marker());
+    reconcile_publication(&h.db, &coordinator);
+
+    // The journal is resolved — the mutation stays — and the machinery is
+    // cleaned up by the recovery.
+    assert!(h.db.pending_publication().unwrap().is_none());
+    let slugs: Vec<String> =
+        h.db.list_papers()
+            .unwrap()
+            .iter()
+            .map(|paper| paper.slug.clone())
+            .collect();
+    assert!(slugs.contains(&first.paper.slug), "{slugs:?}");
+    assert!(slugs.contains(&"second-paper".to_string()), "{slugs:?}");
+    assert!(!publish_new.exists());
+    assert!(!static_dir.join(".publish.pending").exists());
+    assert!(!static_dir.join(".publish.old").exists());
+}
+
+#[test]
+fn a_blocked_recovery_leaves_the_journal_untouched() {
+    // The sabotage the F10 tests use: `.publish.old` exists as a plain
+    // file, so recovery cannot retire the live component and blocks. While
+    // the filesystem truth is unknown the reconciliation must not touch
+    // the journal — commits are refused anyway until the state clears.
+    let h = paper_harness();
+    let pdf = build_pdf(
+        &["Blocked Paper", "some body text"],
+        Some("Blocked Paper"),
+        None,
+    );
+    h.pipeline.process_paper(&pdf).unwrap();
+    h.db.begin_publication("publish_paper").unwrap();
+
+    let static_dir = &h.settings.static_dir;
+    let publish_new = static_dir.join(".publish.new");
+    copy_tree(&static_dir.join("src"), &publish_new.join("src"));
+    copy_tree(&static_dir.join("book"), &publish_new.join("book"));
+    fs::write(static_dir.join(".publish.pending"), "t\n").unwrap();
+    fs::write(static_dir.join(".publish.old"), "not a directory").unwrap();
+
+    let coordinator = BookCoordinator::new(&h.settings).unwrap();
+    assert!(coordinator.publication_blocked());
+    reconcile_publication(&h.db, &coordinator);
+
+    assert_eq!(
+        h.db.pending_publication().unwrap().as_deref(),
+        Some("publish_paper")
+    );
+    // The sabotage and the marker survive for the next restart.
+    assert!(static_dir.join(".publish.pending").exists());
+    assert!(static_dir.join(".publish.old").is_file());
 }

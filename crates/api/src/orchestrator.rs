@@ -13,6 +13,13 @@
 //! isolated and recorded; the live book is never corrupted — a failed job
 //! simply leaves the previous commit in place.
 //!
+//! A crash between the database mutations and the commit is not an
+//! in-process failure, so no rollback runs: every mutating operation
+//! journals a snapshot of the record tables first
+//! ([`Database::begin_publication`]), the commit resolves the journal
+//! inside its critical section, and [`reconcile_publication`] settles
+//! whatever a crash left behind at startup, before any write is accepted.
+//!
 //! The pipeline is synchronous (mirroring the Python original): the axum
 //! handlers wrap the calls in `spawn_blocking`, so the std [`Mutex`] processing
 //! lock is never held across an await point.
@@ -702,6 +709,14 @@ impl Pipeline {
             // (if this scope had taken it out) is restored.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                // Journal first: from here the database can run ahead of the
+                // files, and a crash is reconciled at startup from this
+                // snapshot (see `reconcile_publication`).
+                self.db.begin_publication(if replace.is_some() {
+                    "replace_paper"
+                } else {
+                    "publish_paper"
+                })?;
                 // The replaced row goes first: its slug and identity keys must
                 // be free before the replacement claims them.
                 if let Some(old) = replace_slug {
@@ -789,6 +804,7 @@ impl Pipeline {
         let digest = self.db.digest_of(DigestKind::Paper, slug)?;
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("delete_paper")?;
             let _ = fs::remove_file(
                 work.join("static")
                     .join("src")
@@ -838,6 +854,7 @@ impl Pipeline {
         }
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("rename_paper")?;
             rewrite_md_heading(
                 &work
                     .join("static")
@@ -965,6 +982,12 @@ impl Pipeline {
             // inside one rollback scope.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                // Journal first (see [`Pipeline::process_paper_inner`]).
+                self.db.begin_publication(if replace.is_some() {
+                    "replace_web"
+                } else {
+                    "publish_web"
+                })?;
                 // The replaced row goes first so its slug and URL are free
                 // before the replacement claims them.
                 if let Some(old) = replace_slug {
@@ -1016,6 +1039,7 @@ impl Pipeline {
         };
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("delete_web")?;
             let _ = fs::remove_file(
                 work.join("static")
                     .join("src")
@@ -1052,6 +1076,7 @@ impl Pipeline {
         }
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("rename_web")?;
             rewrite_md_heading(
                 &work
                     .join("static")
@@ -1239,6 +1264,12 @@ impl Pipeline {
             // inside one rollback scope.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                // Journal first (see [`Pipeline::process_paper_inner`]).
+                self.db.begin_publication(if replace.is_some() {
+                    "replace_document"
+                } else {
+                    "publish_document"
+                })?;
                 // The replaced row goes first so its slug and digest are free
                 // before the replacement claims them.
                 if let Some(old) = replace_slug {
@@ -1322,6 +1353,7 @@ impl Pipeline {
         let digest = self.db.digest_of(DigestKind::Document, slug)?;
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("delete_document")?;
             let _ = fs::remove_file(
                 work.join("static")
                     .join("src")
@@ -1370,6 +1402,7 @@ impl Pipeline {
         }
         let work = self.coordinator.stage()?;
         let result = (|| -> Result<(), PipelineError> {
+            self.db.begin_publication("rename_document")?;
             rewrite_md_heading(
                 &work
                     .join("static")
@@ -1474,7 +1507,15 @@ impl Pipeline {
             // The AI panel is snapshotted here so manage.html reflects the
             // switches as they are now; the probe behind it is cached.
             self.coordinator.build(work, Some(&self.ai.panel()))?;
-            self.coordinator.commit(work)
+            // The journal is resolved inside the commit's critical section,
+            // before the publication marker goes — see
+            // [`BookCoordinator::commit_resolving`] and
+            // [`reconcile_publication`].
+            self.coordinator.commit_resolving(work, || {
+                self.db.resolve_publication().map_err(|exc| {
+                    BuildError::msg(format!("could not resolve the publication journal: {exc}"))
+                })
+            })
         })();
         match outcome {
             Ok(()) => {
@@ -1494,6 +1535,62 @@ impl Pipeline {
                 Err(PipelineError::Build(exc))
             }
         }
+    }
+}
+
+/// Reconcile a publication the previous process left between the database
+/// and the files, before any write is accepted.
+///
+/// A pipeline operation journals a snapshot of the record tables before its
+/// first mutation ([`Database::begin_publication`]); a crash mid-operation
+/// leaves that journal behind, and the filesystem evidence decides what it
+/// means:
+///
+/// * a pending publication marker survived startup recovery
+///   ([`BookCoordinator::recovery_saw_marker`]): the interrupted swap was
+///   completed, so the live tree holds the new generation and the database
+///   describes it — the journal is resolved;
+/// * no marker: no rename began, so the live tree is still the previous
+///   generation while the database is ahead of it — the snapshot is
+///   restored, putting the database back where the files are.
+///
+/// A blocked recovery (a failed compensation, see the coordinator) leaves
+/// the journal untouched: commits are refused anyway, and the filesystem
+/// truth is unknown. A failing resolve or revert blocks publication too —
+/// the database cannot be trusted to build on until the state clears.
+pub fn reconcile_publication(db: &Database, coordinator: &BookCoordinator) {
+    let pending = match db.pending_publication() {
+        Ok(pending) => pending,
+        Err(exc) => {
+            tracing::error!("could not read the publication journal: {exc}");
+            return;
+        }
+    };
+    let Some(op) = pending else {
+        return;
+    };
+    if coordinator.publication_blocked() {
+        tracing::warn!(
+            "publication is blocked and the journal still holds the pending \
+             '{op}' publication; leaving it for the operator to inspect"
+        );
+        return;
+    }
+    let outcome = if coordinator.recovery_saw_marker() {
+        tracing::info!(
+            "resolving the '{op}' publication interrupted by the last run: \
+             the swap completed, so database and files agree"
+        );
+        db.resolve_publication()
+    } else {
+        tracing::info!(
+            "reverting the '{op}' publication interrupted by the last run: \
+             the live tree is still the previous generation"
+        );
+        db.revert_publication()
+    };
+    if let Err(exc) = outcome {
+        coordinator.block_publication(&format!("publication journal reconciliation failed: {exc}"));
     }
 }
 

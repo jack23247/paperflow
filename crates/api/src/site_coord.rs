@@ -156,6 +156,13 @@ pub struct BookCoordinator {
     /// on top of — or clean away — the retained copies; only a backend
     /// restart, which retries the recovery, clears it.
     publish_blocked: AtomicBool,
+    /// Whether startup recovery found a pending publication marker: an
+    /// interrupted swap was finished (or is being finished), so the live
+    /// tree holds the *new* generation. Without a marker no rename began and
+    /// the live tree is the *previous* generation. The database-side
+    /// reconciliation reads this to decide whether a journaled publication
+    /// is resolved or reverted.
+    recovery_saw_marker: AtomicBool,
 }
 
 impl BookCoordinator {
@@ -170,6 +177,7 @@ impl BookCoordinator {
             settings: settings.clone(),
             work_root,
             publish_blocked: AtomicBool::new(false),
+            recovery_saw_marker: AtomicBool::new(false),
         };
         coordinator.cleanup_orphans();
         coordinator.recover_publication();
@@ -185,6 +193,13 @@ impl BookCoordinator {
     /// [`BookCoordinator::publish_blocked`].
     pub fn publication_blocked(&self) -> bool {
         self.publish_blocked.load(Ordering::SeqCst)
+    }
+
+    /// Whether startup recovery found a pending publication marker — an
+    /// interrupted swap was finished, so the live tree holds the new
+    /// generation. See [`BookCoordinator::recovery_saw_marker`].
+    pub fn recovery_saw_marker(&self) -> bool {
+        self.recovery_saw_marker.load(Ordering::SeqCst)
     }
 
     // --- staging ----------------------------------------------------------------
@@ -283,6 +298,25 @@ impl BookCoordinator {
     /// later [`BookCoordinator::commit`] is refused until a backend restart
     /// resolves the state.
     pub fn commit(&self, work: &Path) -> Result<(), BuildError> {
+        self.commit_resolving(work, || Ok(()))
+    }
+
+    /// [`commit`] with a confirmation hook.
+    ///
+    /// `confirm` runs after the swapped-in generation is verified and
+    /// *before* the retained copies and the marker are removed. The caller's
+    /// publication journal is resolved here, inside the critical section:
+    /// a crash can then never leave the state "journal pending, marker
+    /// absent, files new", which would be indistinguishable from a crash
+    /// before any rename and would make startup reconciliation revert a
+    /// publication that actually completed. A failing `confirm` is treated
+    /// as a commit failure: the half-confirmed swap is compensated like any
+    /// other.
+    pub fn commit_resolving(
+        &self,
+        work: &Path,
+        confirm: impl FnOnce() -> Result<(), BuildError>,
+    ) -> Result<(), BuildError> {
         if self.publication_blocked() {
             return Err(BuildError::msg(
                 "publication is blocked: an earlier commit or recovery failed and its \
@@ -358,7 +392,12 @@ impl BookCoordinator {
                 }
             }
 
-            // 5. Publication confirmed: the previous generation may go. The
+            // 5. Confirm the publication with the caller (see
+            //    [`BookCoordinator::commit_resolving`]) while the marker
+            //    still proves what is on disk.
+            confirm().map_err(|exc| io::Error::other(exc.to_string()))?;
+
+            // 6. Publication confirmed: the previous generation may go. The
             //    cleanup is best effort — leftovers are harmless and
             //    recovered at startup.
             remove_any(&publish_old);
@@ -444,6 +483,12 @@ impl BookCoordinator {
         let publish_old = static_dir.join(PUBLISH_OLD);
         let pending = static_dir.join(PUBLISH_PENDING);
 
+        // Recorded before anything is removed: the database-side
+        // reconciliation decides between resolving and reverting a journaled
+        // publication from this evidence.
+        self.recovery_saw_marker
+            .store(pending.exists(), Ordering::SeqCst);
+
         remove_any(&static_dir.join(LEGACY_OLD_BOOK));
 
         if !pending.exists() {
@@ -522,10 +567,10 @@ impl BookCoordinator {
 
     /// Record a failed recovery: keep all publication state on disk and
     /// refuse every later commit until a restart retries the recovery.
-    fn block_publication(&self, reason: &str) {
+    pub fn block_publication(&self, reason: &str) {
         tracing::error!(
-            "{reason}; the marker and the retained generation are kept on disk and \
-             publication is blocked until the backend restarts and the recovery succeeds"
+            "{reason}; the unresolved state is kept on disk and publication is \
+             blocked until the backend restarts and the recovery succeeds"
         );
         self.publish_blocked.store(true, Ordering::SeqCst);
     }
