@@ -453,6 +453,12 @@ management is unauthenticated — treat it as a signal that the reader must stay
 on a trusted network. The bot behaves the same way: with `TELEGRAM_ALLOWED_USER_IDS`
 empty it warns at startup that any Telegram user can command it.
 
+Open-by-default is a deliberate choice, not an oversight: Paperflow is designed
+for a trusted network (home LAN, Tailscale, a VPN), and the backend carries no
+authentication of its own. An instance exposed beyond a trusted network should
+set `MANAGE_USER`/`MANAGE_PASSWORD`, a Telegram allowlist, or both — or sit
+behind a reverse proxy that terminates TLS and authenticates.
+
 **Important:** the backend's host port binds to `127.0.0.1` only, so the API
 is not reachable from the network; management traffic reaches the backend
 exclusively through the reader's `/api/` proxy, where this authentication

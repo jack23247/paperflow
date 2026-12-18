@@ -18,7 +18,7 @@ Six original failure modes appear resolved in the reviewed source. F01 and F07 r
 | F04 | Fixed | [Workers claim only queued jobs](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/core/src/db.rs#L507-L562). The API stores bytes while the job is preparing. |
 | F05 | Fixed | [Publication](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/site_coord.rs#L272-L301) copies to a hidden directory on the destination filesystem before renaming. |
 | F06 | Fixed | [Rejected uploads](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa34234d57f327c298e35c7/crates/api/src/api.rs#L1110-L1144) enter a terminal failure state and cannot be claimed. History retention is tracked in F14. |
-| F07 | Partial | The reader and bot warn about open access. Defaults remain permissive. |
+| F07 | Won't fix | The reader and bot warn about open access; open-by-default is a deliberate trusted-network trade-off, documented in the README. |
 | F08 | Fixed | The README distinguishes Rust PDF extraction from converter capabilities and queued browser uploads from synchronous requests. |
 
 ## High severity
@@ -50,6 +50,8 @@ The [reader](https://github.com/jack23247/paperflow/blob/c818c74e17b9f01bcaa3423
 **Recommendation.** Require credentials or an explicit opt-in to open management. Require an allowlist or explicit public mode when enabling the bot. Document the trusted-network assumption and HTTPS setup.
 
 **Regression test.** Check empty and partial credentials, authenticated management, public reading, and disallowed Telegram messages and button presses.
+
+**Won't fix — accepted trade-off.** Paperflow targets a trusted network (home LAN, Tailscale, a VPN): the backend binds loopback-only in the shipped Compose topology, and both the reader and the bot already warn prominently at startup when credentials or an allowlist are missing. Enforcing credentials or an allowlist by default was declined as a scope decision — it would break the zero-configuration quick start that the project optimizes for. The documentation half of the recommendation is taken: the README's access-control section now states the trusted-network assumption explicitly and names the hardening paths (`MANAGE_USER`/`MANAGE_PASSWORD`, a Telegram allowlist, or an authenticating TLS-terminating reverse proxy).
 
 ### F11 — A stale replacement can overwrite a different item
 
