@@ -591,22 +591,22 @@ impl Pipeline {
                 markdown_path: format!("papers/{slug}.md"),
                 created_at: utc_now_iso(),
             };
-            self.db.insert_paper(&paper, has_summary)?;
-            // The digest is recorded with the row, inside the lock. A failure
-            // here rolls the paper back rather than being logged: publishing
-            // without a digest would silently disable dedup for this paper.
-            if let Err(exc) =
-                self.db
-                    .record_digest(DigestKind::Paper, &digest, &slug, &paper.created_at)
-            {
-                let _ = self.db.delete_paper(&slug);
-                return Err(exc.into());
-            }
-            // NOTE: stage() sits outside the rollback try (Python parity): a
-            // staging failure leaves the row behind, and later builds skip
-            // the fileless row with a warning.
+            // Stage first: staging is fallible I/O, and no row exists yet, so
+            // a staging failure leaves no database footprint at all — the
+            // upload can simply be retried. Everything from here on sits
+            // inside one rollback scope: on failure the work dir is discarded
+            // and the row and its digest are removed.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                self.db.insert_paper(&paper, has_summary)?;
+                // The digest is recorded with the row: publishing without one
+                // would silently disable dedup for this paper.
+                self.db.record_digest(
+                    DigestKind::Paper,
+                    &digest,
+                    &slug,
+                    &paper.created_at,
+                )?;
                 let papers_dir = work.join("static").join("src").join("papers");
                 fs::create_dir_all(&papers_dir)?;
                 fs::write(
@@ -786,10 +786,12 @@ impl Pipeline {
                 markdown_path: format!("web/{slug}.md"),
                 created_at: utc_now_iso(),
             };
-            self.db.insert_web_article(&web)?;
-            // NOTE: stage() sits outside the rollback try (Python parity).
+            // Stage first so a staging failure leaves no database footprint
+            // (see [`Pipeline::process_paper`]); everything after it sits
+            // inside one rollback scope.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                self.db.insert_web_article(&web)?;
                 let web_dir = work.join("static").join("src").join("web");
                 fs::create_dir_all(&web_dir)?;
                 fs::write(
@@ -993,19 +995,20 @@ impl Pipeline {
                 markdown_path: format!("documents/{slug}.md"),
                 created_at: utc_now_iso(),
             };
-            self.db.insert_document(&document)?;
-            // Recorded with the row, inside the lock; a failure rolls the
-            // document back rather than publishing it without a dedup key.
-            if let Err(exc) =
-                self.db
-                    .record_digest(DigestKind::Document, &digest, &slug, &document.created_at)
-            {
-                let _ = self.db.delete_document(&slug);
-                return Err(exc.into());
-            }
-            // NOTE: stage() sits outside the rollback try (Python parity).
+            // Stage first so a staging failure leaves no database footprint
+            // (see [`Pipeline::process_paper`]); everything after it sits
+            // inside one rollback scope.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
+                self.db.insert_document(&document)?;
+                // Recorded with the row: publishing without a dedup key would
+                // silently disable dedup for this document.
+                self.db.record_digest(
+                    DigestKind::Document,
+                    &digest,
+                    &slug,
+                    &document.created_at,
+                )?;
                 let documents_dir = work.join("static").join("src").join("documents");
                 fs::create_dir_all(&documents_dir)?;
                 fs::write(

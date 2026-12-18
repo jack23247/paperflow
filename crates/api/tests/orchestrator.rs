@@ -492,6 +492,82 @@ fn failed_build_does_not_publish_and_never_corrupts_book() {
     assert_work_clean(&h);
 }
 
+// --- Staging-failure rollback -----------------------------------------------------------
+
+/// Sabotage staging by replacing the work dir with a plain file: every
+/// `stage()` call then fails deterministically at `create_dir_all` (which
+/// hits a non-directory) without depending on process permissions.
+fn break_staging(h: &Harness) {
+    let work = h.settings.work_dir();
+    fs::remove_dir_all(&work).unwrap();
+    fs::write(&work, b"not a directory").unwrap();
+}
+
+fn fix_staging(h: &Harness) {
+    let work = h.settings.work_dir();
+    fs::remove_file(&work).unwrap();
+    fs::create_dir_all(&work).unwrap();
+}
+
+#[test]
+fn a_staging_failure_leaves_no_paper_row_or_digest_behind() {
+    let h = paper_harness();
+    break_staging(&h);
+
+    let pdf = build_pdf(&["Staging Will Fail", "body"], None, None);
+    let err = h.pipeline.process_paper(&pdf).unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+
+    // Neither the row nor its dedup digest survives: the same bytes can be
+    // uploaded again as soon as staging works. (Regression: staging used to
+    // sit outside the rollback, and a ghost row plus digest blocked the
+    // retry as a duplicate of a file that was never written.)
+    assert!(h.db.list_papers().unwrap().is_empty());
+    fix_staging(&h);
+    assert!(h.pipeline.process_paper(&pdf).is_ok());
+}
+
+#[test]
+fn a_staging_failure_leaves_no_web_row_behind() {
+    let h = default_harness();
+    break_staging(&h);
+
+    let err = h
+        .pipeline
+        .publish_web_article("https://example.com/staging")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+    assert!(h
+        .db
+        .find_web_by_url("https://example.com/staging")
+        .unwrap()
+        .is_none());
+    fix_staging(&h);
+    assert!(h
+        .pipeline
+        .publish_web_article("https://example.com/staging")
+        .is_ok());
+}
+
+#[test]
+fn a_staging_failure_leaves_no_document_row_or_digest_behind() {
+    let (h, _converter) = doc_harness(vec![]);
+    break_staging(&h);
+
+    // A native format skips the converter, so staging is the failure point.
+    let err = h
+        .pipeline
+        .process_document("note.md", b"# Note\n\nbody\n")
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
+    assert!(h.db.list_documents().unwrap().is_empty());
+    fix_staging(&h);
+    assert!(h
+        .pipeline
+        .process_document("note.md", b"# Note\n\nbody\n")
+        .is_ok());
+}
+
 #[test]
 fn cleaner_replaces_body_markdown() {
     let cleaner = FakeCleaner::new("rewrite");
