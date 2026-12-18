@@ -568,6 +568,166 @@ fn a_staging_failure_leaves_no_document_row_or_digest_behind() {
         .is_ok());
 }
 
+// --- Replacement safety -------------------------------------------------------------------
+
+/// A fetcher that answers the first URL it sees and fails every later fetch,
+/// so a published article can be replaced by a fetch that goes down.
+struct OnceFetcher {
+    title: &'static str,
+    calls: Mutex<usize>,
+}
+
+impl WebFetcher for OnceFetcher {
+    fn fetch(&self, url: &str) -> (Option<FetchedArticle>, String) {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            (
+                Some(FetchedArticle {
+                    url: url.to_string(),
+                    title: self.title.to_string(),
+                    body_markdown: "## Heading\n\nSome extracted body text.".to_string(),
+                    fetched_at: "2026-01-01T00:00:00Z".to_string(),
+                }),
+                String::new(),
+            )
+        } else {
+            (None, "the site is down".to_string())
+        }
+    }
+}
+
+#[test]
+fn a_replacement_that_cannot_be_extracted_keeps_the_original() {
+    let h = paper_harness();
+    let pdf = build_pdf(&["Original Paper", "body"], None, None);
+    let first = h.pipeline.process_paper(&pdf).unwrap();
+
+    // Garbage bytes: the replacement fails at extraction, before anything is
+    // deleted.
+    let err = h
+        .pipeline
+        .replace_paper(b"not a pdf at all", &first.paper.slug)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Paper(_)), "{err:?}");
+
+    // The stored paper is untouched: the row and its file survive, and the
+    // original bytes are still recognised as stored (the digest survived).
+    assert!(h.db.get_paper(&first.paper.slug).unwrap().is_some());
+    let md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("papers")
+        .join(format!("{}.md", first.paper.slug));
+    assert!(
+        md.is_file(),
+        "the stored markdown must survive a failed replacement"
+    );
+    let dup = h.pipeline.process_paper(&pdf).unwrap_err();
+    assert!(
+        matches!(dup, PipelineError::DuplicateDigestPaper(_)),
+        "{dup:?}"
+    );
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_web_replacement_whose_fetch_fails_keeps_the_archived_copy() {
+    let h = harness(
+        Arc::new(OnceFetcher {
+            title: "Archived Article",
+            calls: Mutex::new(0),
+        }),
+        None,
+        None,
+    );
+    let url = "https://example.com/archive";
+    let first = h.pipeline.publish_web_article(url).unwrap();
+
+    // The site is down for the replacement fetch.
+    let err = h
+        .pipeline
+        .replace_web_article(url, &first.web.slug)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Web(_)), "{err:?}");
+
+    // The archived copy survives, file and row alike.
+    assert!(h.db.get_web(&first.web.slug).unwrap().is_some());
+    let md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("web")
+        .join(format!("{}.md", first.web.slug));
+    assert!(
+        md.is_file(),
+        "the archived markdown must survive a failed replacement"
+    );
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_document_replacement_whose_conversion_fails_keeps_the_original() {
+    // The converter script fails every call, so a converted replacement
+    // cannot succeed; the first document is native and skips the converter.
+    let (h, _converter) = doc_harness(vec![Err("the sidecar is down".to_string())]);
+    let first = h
+        .pipeline
+        .process_document("note.md", b"# Note\n\nbody\n")
+        .unwrap();
+
+    let err = h
+        .pipeline
+        .replace_document("deck.docx", b"bytes", &first.document.slug)
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::Document(_)), "{err:?}");
+
+    assert!(h.db.get_document(&first.document.slug).unwrap().is_some());
+    let md = h
+        .settings
+        .static_dir
+        .join("src")
+        .join("documents")
+        .join(format!("{}.md", first.document.slug));
+    assert!(
+        md.is_file(),
+        "the stored markdown must survive a failed replacement"
+    );
+    assert_work_clean(&h);
+}
+
+#[test]
+fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
+    let h = paper_harness();
+    // Both PDFs carry the same title (its own paragraph, so the metadata
+    // heuristics read it as the title), so the replacement reuses the slug.
+    let first_pdf = build_pdf_with_gap(&["Edition One", "first body text"], None, None, 48);
+    let second_pdf = build_pdf_with_gap(&["Edition One", "second body text"], None, None, 48);
+    let first = h.pipeline.process_paper(&first_pdf).unwrap();
+
+    let second = h
+        .pipeline
+        .replace_paper(&second_pdf, &first.paper.slug)
+        .unwrap();
+
+    // Same slug, one row, and the published content is the new one.
+    assert_eq!(second.paper.slug, first.paper.slug);
+    assert_eq!(h.db.list_papers().unwrap().len(), 1);
+    let md = read(
+        &h.settings
+            .static_dir
+            .join("src")
+            .join("papers")
+            .join(format!("{}.md", second.paper.slug)),
+    );
+    assert!(md.contains("second body text"), "{md}");
+    assert!(!md.contains("first body text"), "{md}");
+    // The old bytes are no longer stored, so they can be re-uploaded — the
+    // replacement took their place, exactly as a delete would have.
+    assert!(h.pipeline.process_paper(&first_pdf).is_ok());
+}
+
 #[test]
 fn cleaner_replaces_body_markdown() {
     let cleaner = FakeCleaner::new("rewrite");

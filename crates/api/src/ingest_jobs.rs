@@ -82,9 +82,12 @@ impl IngestQueue {
 
     /// Hold the bytes for a queued replacement of an already stored item.
     ///
-    /// The pipeline removes the stored item before it ingests the new bytes, so
-    /// a replacement that fails leaves nothing where there was something. That
-    /// is why the target is recorded with the bytes rather than recovered later.
+    /// A replacement ingests the new copy first and removes the stored item
+    /// only when the replacement commits, so a failure leaves the library
+    /// exactly as it was. The target still travels with the bytes rather than
+    /// being recovered later: the row's shape is a contract with volumes
+    /// already in the field, and a replacement that could not name its target
+    /// is one that should never run.
     pub fn store_replacing(
         &self,
         id: i64,
@@ -221,16 +224,10 @@ fn process_claimed(pipeline: &Pipeline, db: &Database, queue: &IngestQueue, job:
     let (status, slug, message) = match ran {
         Ok(outcome) => ("done", outcome.paper.slug, String::new()),
         Err(exc) => {
+            // A failed replacement changes nothing: the stored item is only
+            // removed when the replacement commits, so the plain failure
+            // message is the whole story.
             let (slug, message) = failure_detail(&exc);
-            // A replacement removes the stored copy before it ingests, so a
-            // failure here can leave the library without the item. The status
-            // page is the only place that can say so, and the user has by now
-            // left it.
-            let message = match (replace, message.is_empty()) {
-                (Some(_), false) => format!("{message} The stored copy was removed as part of the replacement, so the library no longer holds it."),
-                (Some(_), true) => "The stored copy was removed as part of the replacement, so the library no longer holds it.".to_string(),
-                (None, _) => message,
-            };
             ("failed", slug, message)
         }
     };
@@ -286,8 +283,8 @@ mod tests {
 
     #[test]
     fn a_replacement_carries_the_item_it_overwrites() {
-        // A queued replacement has to know what it is replacing: the pipeline
-        // removes the stored copy before it ingests, and there is no way back.
+        // A queued replacement has to know what it is replacing: the target
+        // travels with the bytes and is not recovered from the database later.
         let queue = IngestQueue::new(1024);
         queue.store(1, b"pdf".to_vec()).unwrap();
         queue

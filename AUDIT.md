@@ -6,14 +6,13 @@ Reviewed [jack23247/paperflow](https://github.com/jack23247/paperflow/tree/main)
 
 This was a static source review focused on ingestion, persistence, background processing, deployment configuration and relevant tests. Git access failed due to a certificate error, so I inspected the source through GitHub. I couldn't run the test suite or dependency scanners.
 
-> **Update (2026-12-18).** F03, F04, F06 and F08 have been fixed and were removed from this document; their IDs are retired, not reused. F07 is partially addressed (startup warnings only). What remains: F01, F02, F05 and the residual half of F07.
+> **Update (2026-12-18).** F02, F03, F04, F06 and F08 have been fixed and were removed from this document; their IDs are retired, not reused. F07 is partially addressed (startup warnings only). What remains: F01, F05 and the residual half of F07.
 
 ## 1. Findings
 
 | ID | Severity | Finding |
 |---|---|---|
 | F01 | 🔴 High | Non-atomic filesystem publication can destroy existing content |
-| F02 | 🔴 High | Replacement permanently deletes the original before validating its successor |
 | F05 | 🟠 Medium | Cross-filesystem publication can expose incomplete output |
 | F07 | 🟠 Medium | Default deployment permits unauthenticated management (partially addressed) |
 
@@ -39,23 +38,6 @@ The database rollback performed by the caller cannot restore the removed Markdow
 - Atomically switch a `current` reference to the completed generation.
 - Retain the previous generation until successful publication is confirmed.
 - Implement startup recovery for interrupted commits.
-
-### F02 — Replacement can cause permanent data loss
-
-[Paper replacement](https://github.com/jack23247/paperflow/blob/a7dc9fc/crates/api/src/orchestrator.rs#L643-L659) · [Web replacement](https://github.com/jack23247/paperflow/blob/a7dc9fc/crates/api/src/orchestrator.rs#L815-L825) · [Document replacement](https://github.com/jack23247/paperflow/blob/a7dc9fc/crates/api/src/orchestrator.rs#L1033-L1044)
-
-All three replacement implementations follow the same destructive pattern.
-
-```rust
-self.delete_paper(existing_slug)?;
-self.process_paper(pdf_bytes)
-```
-
-For example, refreshing a previously archived article when its original website is unavailable deletes the archived copy before discovering that the fetch failed.
-
-The behavior is documented and intentional, but it conflicts with the broader requirement that failed conversions and fetches preserve existing content.
-
-**Recommended fix:** Process the replacement first, validate it, and publish both the removal and insertion in a single coordinated operation.
 
 ### F05 — Cross-filesystem fallback exposes partial builds
 
@@ -111,19 +93,16 @@ The most valuable additions would be failure-injection tests at persistence boun
 |---|---|
 | Disk fills during source publication | Previous library remains intact |
 | Process terminates during book swap | Restart restores a complete generation |
-| Replacement conversion fails | Original item remains available |
-| Article refresh times out | Archived article survives |
 | Publication crosses filesystem boundaries | Reader never serves partial output |
 
-(The staging-retry, worker-claim-race and queue-capacity cases from the
-original list are covered by the fixes to F03, F04 and F06 and have
-regression tests in the repository.)
+(The staging-retry, worker-claim-race, queue-capacity and replacement-failure
+cases from the original list are covered by the fixes to F03, F04, F06 and
+F02 and have regression tests in the repository.)
 
 ## 4. Recommended remediation order
 
 | Priority | Work | Effort |
 |---|---|---|
-| P0 | Make replacements transactional | Medium |
 | P0 | Implement crash-safe filesystem publication | Large |
 | P1 | Add failure-injection integration tests | Medium |
 | P1 | Harden deployment defaults (residual half of F07) | Small |

@@ -103,14 +103,16 @@ A duplicate can be overwritten from that page. A browser will not repopulate a
 file input, so the rejected upload's bytes are held in memory for half an hour
 under a cap of one upload's worth, and the page posts a key back to
 `/api/{papers,documents,web}/{slug}/replace`; an article re-posts its URL, which
-needs no stash. A replacement removes the stored item and ingests the new copy
-through the normal pipeline, so it may land on a different address, and a
-replacement whose ingestion fails says so rather than looking like an ordinary
-rejection. A browser replacing a **paper** takes the same queued path as an
-upload, for the same reason: a replacement runs the whole pipeline over new
-bytes, and the person who pressed *Replace* is no less willing to wait for an
-answer than the one who filled in the form. Documents and articles still run
-inside their own request.
+needs no stash. A replacement ingests the new copy through the normal pipeline
+and removes the stored item only when that replacement commits, so a failed
+replacement leaves the library exactly as it was. The new item's own metadata
+decides its address: a replacement whose title yields the same slug keeps the
+item's URL, and one that does not lands on a new address with the old item
+removed by the same commit. A browser replacing a **paper** takes the same
+queued path as an upload, for the same reason: a replacement runs the whole
+pipeline over new bytes, and the person who pressed *Replace* is no less
+willing to wait for an answer than the one who filled in the form. Documents
+and articles still run inside their own request.
 
 Pressing the button twice is refused: a key works once.
 

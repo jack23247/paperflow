@@ -439,13 +439,13 @@ fn html_error(
         ));
     }
     if let Some(offer) = replace {
-        // Said plainly, because replacing removes the stored item before the
-        // new copy is ingested: a replacement that then fails does not leave
-        // the library as it was.
+        // Said plainly, including what a failure does *not* do: the stored
+        // item leaves the library only when the replacement commits.
         body.push_str(
             "
-<p>Replacing it removes the item above and stores this upload in its place. \
-The replacement is ingested again, so it may land on a different address.</p>",
+<p>Replacing it ingests this upload and removes the item above. If the \
+replacement fails, the library is left as it was. The replacement is \
+ingested again, so it may land on a different address.</p>",
         );
         body.push_str(&format!(
             "
@@ -700,12 +700,13 @@ fn form_field(body: &[u8], name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Report a replacement whose ingestion failed after the stored item was
-/// already removed.
+/// Report a failed replacement.
 ///
-/// The status follows the underlying cause, but the message has to say that the
-/// item is gone: a status code cannot convey that, and it is the part a caller
-/// cannot infer. Being blunt here is the point.
+/// A replacement ingests the new copy first and removes the stored item only
+/// when the replacement commits, so a failure here changes nothing. The
+/// status follows the underlying cause, and the message says the stored item
+/// is untouched: a status code cannot convey that, and it is the part a
+/// caller cannot infer. Being blunt here is the point.
 fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineError) -> Response {
     let status = match exc {
         PipelineError::Paper(_) | PipelineError::Document(_) | PipelineError::Web(_) => {
@@ -717,7 +718,7 @@ fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineEr
         headers,
         settings,
         status,
-        &format!("the stored item was removed but the replacement failed: {exc}"),
+        &format!("the replacement failed; the stored item is untouched: {exc}"),
         None,
     )
 }
@@ -1371,9 +1372,10 @@ async fn form_delete_paper(
 /// Replace a stored paper with an upload that was rejected as a duplicate.
 ///
 /// The bytes come back out of the stash rather than the request, because the
-/// page offering this button cannot resend the file. The replacement removes
-/// the stored item before ingesting, so a failure afterwards is reported as
-/// what it is rather than passing for an ordinary rejected upload.
+/// page offering this button cannot resend the file. The replacement is
+/// ingested before the stored item is removed, so a failure afterwards is
+/// reported as what it is — with the library unchanged — rather than passing
+/// for an ordinary rejected upload.
 async fn form_replace_paper(
     State(state): State<AppState>,
     Path(slug): Path<String>,
