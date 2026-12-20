@@ -1,9 +1,6 @@
-//! Hermetic tests for the Telegram bot (port of `bot/tests/test_bot_main.py`).
-//!
-//! No network is involved: both the Telegram Bot API and the Paperflow
-//! backend are faked behind the injected [`HttpTransport`] (the
-//! `httpx.MockTransport` equivalent), and all async code runs through
-//! `#[tokio::test]`.
+//! Hermetic tests for the Telegram bot. No network is involved: both the
+//! Telegram Bot API and the Paperflow backend are faked behind the injected
+//! [`HttpTransport`], and all async code runs through `#[tokio::test]`.
 
 mod common;
 
@@ -73,7 +70,7 @@ fn body_409_paper() -> Value {
 }
 
 /// A Telegram fake scripted for a full PDF round trip (ack, file, bytes,
-/// reply) — the Python `_pdf_fake`.
+/// reply).
 fn pdf_fake() -> Arc<FakeTransport> {
     FakeTransport::scripted(vec![
         Script::Result(json!({ "chat_id": 7 })), // PROCESSING_PDF ack
@@ -112,8 +109,6 @@ fn doc_fake(file_path: &str, bytes: &[u8]) -> Arc<FakeTransport> {
         Script::Result(json!({ "chat_id": 7 })), // result reply
     ])
 }
-
-// --------------------------------------------------------------- extract_url
 
 #[test]
 fn extract_url_plain() {
@@ -158,8 +153,6 @@ fn extract_url_without_http_url_returns_none() {
     }
 }
 
-// -------------------------------------------------------------- reader_link
-
 #[test]
 fn reader_link_relative_path_is_prefixed() {
     let s = BotSettings {
@@ -192,8 +185,6 @@ fn reader_link_missing_falls_back_to_base() {
     };
     assert_eq!(reader_link(&s, &json!({})), "http://reader:8080/");
 }
-
-// ----------------------------------------------------------- reply builders
 
 #[test]
 fn success_reply_uses_title_and_reader_link() {
@@ -326,8 +317,6 @@ fn paper_failure_reply_matrix() {
         assert_eq!(paper_failure_reply(status, &body), expected);
     }
 }
-
-// ------------------------------------------------------------ handle_update
 
 #[tokio::test]
 async fn handle_update_ingests_url_and_replies_with_reader_link() {
@@ -691,8 +680,6 @@ async fn handle_update_ignores_non_int_chat_id() {
     assert!(pf.all().is_empty());
 }
 
-// ------------------------------------------------------------------- AI panel
-
 /// A panel body as `GET /api/system/ai` answers it: three passes, the first
 /// chosen by the operator and on, the other two still following `.env` and off.
 fn ai_body() -> Value {
@@ -1029,8 +1016,6 @@ async fn ai_callback_reports_a_rejected_write() {
         "Paperflow could not update the AI settings: each AI pass must be a boolean"
     );
 }
-
-// ---------------------------------------------------------- PDF documents
 
 #[tokio::test]
 async fn handle_update_pdf_happy_path_uploads_and_replies() {
@@ -1483,8 +1468,6 @@ async fn handle_update_pdf_denied_for_non_allowlisted_sender() {
     assert!(pf.all().is_empty());
 }
 
-// -------------------------------------------------------------- TelegramApi
-
 #[tokio::test]
 async fn call_posts_to_bot_api_url_and_returns_result() {
     let tg = FakeTransport::scripted(vec![Script::Result(json!({ "ok": "yes" }))]);
@@ -1696,8 +1679,6 @@ async fn download_file_http_error_raises() {
     }
 }
 
-// ----------------------------------------------------------------- poll_loop
-
 #[tokio::test]
 async fn poll_loop_advances_offset() {
     let tg = FakeTransport::scripted(vec![
@@ -1819,8 +1800,6 @@ async fn poll_loop_propagates_cancellation() {
         .unwrap_err();
     assert!(matches!(err, BotError::Cancelled));
 }
-
-// ----------------------------------------------------------------------- park
 
 #[tokio::test]
 async fn park_sleeps_in_intervals_until_signalled() {

@@ -1,28 +1,15 @@
 //! Processing engine: coordinates papers, documents, web articles and site
-//! builds (port of `backend/orchestrator.py`).
-//!
-//! All operations that mutate the book tree share one global processing lock,
-//! so paper processing and web-article publishing never run concurrently and
-//! the staged-tree protocol ([`crate::site_coord::BookCoordinator`]) can
-//! assume exclusive access. PDF extraction, LLM summarization, article
-//! fetching and document conversion happen outside the lock; only the
-//! stage/build/commit section holds it, keeping paper and web jobs strictly
-//! serialized.
-//!
-//! Failure policy: any per-paper or per-article failure is
-//! isolated and recorded; the live book is never corrupted — a failed job
-//! simply leaves the previous commit in place.
-//!
-//! A crash between the database mutations and the commit is not an
-//! in-process failure, so no rollback runs: every mutating operation
-//! journals a snapshot of the record tables first
-//! ([`Database::begin_publication`]), the commit resolves the journal
-//! inside its critical section, and [`reconcile_publication`] settles
-//! whatever a crash left behind at startup, before any write is accepted.
-//!
-//! The pipeline is synchronous (mirroring the Python original): the axum
-//! handlers wrap the calls in `spawn_blocking`, so the std [`Mutex`] processing
-//! lock is never held across an await point.
+//! builds.
+//! All operations that mutate the book tree share one global processing lock
+//! (the staged-tree protocol, [`crate::site_coord::BookCoordinator`], assumes
+//! exclusive access); PDF extraction, LLM passes, article fetching and
+//! document conversion happen outside it, and the pipeline is synchronous so
+//! the std [`Mutex`] is never held across an await point. A crash between the
+//! database mutations and the commit needs no in-process rollback: every
+//! mutating operation journals a snapshot of the record tables first
+//! ([`Database::begin_publication`]), the commit resolves the journal inside
+//! its critical section, and [`reconcile_publication`] settles whatever a
+//! crash left behind at startup.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,14 +45,14 @@ pub trait WebFetcher: Send + Sync {
 }
 
 /// Injects the optional Markdown cleanup pass into the pipeline (tests swap
-/// this out; the Python original duck-types `MarkdownCleaner`).
+/// this out).
 pub trait Cleaner: Send + Sync {
     /// Return the cleaned body, or `None` to publish the raw Markdown.
     fn clean(&self, body_markdown: &str) -> Option<String>;
 }
 
 /// Injects the optional metadata repair pass into the pipeline (tests swap
-/// this out; the Python original duck-types `MetadataRepairer`).
+/// this out).
 pub trait Repairer: Send + Sync {
     /// Return repaired metadata, or `None` to keep the heuristic values.
     fn repair(
@@ -114,8 +101,7 @@ pub struct PaperError(pub String);
 pub struct WebError(pub String);
 
 /// A document could not be ingested. The variants carry the HTTP semantics
-/// the API layer maps onto responses (Pipeline C: conversion failures reject
-/// with a suitable error and never store partial content):
+/// the API layer maps onto responses:
 /// [`DocumentError::BadUpload`] -> 400, [`DocumentError::Unsupported`] ->
 /// 415, [`DocumentError::TooLarge`] -> 413, [`DocumentError::Conversion`] ->
 /// 422, [`DocumentError::ConverterUnavailable`] -> 502.
@@ -203,16 +189,11 @@ pub enum PipelineError {
     Io(#[from] std::io::Error),
 }
 
-/// The stored item a replacement overwrites, bound to its identity.
-///
-/// A slug alone is not an identity: it is reused as soon as its row is
-/// gone, so a confirmation left open while the original is deleted and its
-/// slug taken by another item would destroy the *newer* item. The row's
-/// `AUTOINCREMENT` id is the immutable identity — never reused, so it names
-/// exactly one row for as long as it exists, even when two records share a
-/// slug *and* a whole-second `created_at` — and a replacement whose target
-/// no longer matches is rejected with [`PipelineError::StaleReplacement`]
-/// instead of mutating whatever took the slug.
+/// The stored item a replacement overwrites, bound to its identity. A slug
+/// alone is not an identity: it is reused once its row is gone, so the row's
+/// `AUTOINCREMENT` id (never reused) is what makes the binding safe. A
+/// replacement whose target no longer matches is rejected with
+/// [`PipelineError::StaleReplacement`].
 #[derive(Debug, Clone)]
 pub struct ReplaceTarget {
     pub slug: String,
@@ -314,11 +295,8 @@ impl Pipeline {
         })
     }
 
-    /// Pipeline with injectable components (tests pass a [`WebFetcher`] stub
-    /// and a [`ConverterClient`] over a fake transport; `None` LLM components
-    /// disable the corresponding pass).
-    // The argument count is the point: this is the single dependency-injection
-    // seam, one parameter per replaceable component.
+    /// The dependency-injection seam: one parameter per replaceable
+    /// component. `None` LLM components disable the corresponding pass.
     #[allow(clippy::too_many_arguments)]
     pub fn with_components(
         settings: Settings,
@@ -346,8 +324,6 @@ impl Pipeline {
             repairer,
         }
     }
-
-    // --- read-only state ----------------------------------------------------------
 
     /// The runtime state of the optional LLM passes, for the management page
     /// and `GET /api/system/ai`.
@@ -390,25 +366,9 @@ impl Pipeline {
         })
     }
 
-    // --- startup ------------------------------------------------------------------
-
-    /// Build the book at startup if it is missing or its theme is stale.
-    ///
-    /// A fresh `/static` volume contains only the source tree, so the reader
-    /// (which serves `static/book` read-only) would have nothing to serve
-    /// until the first upload or sync. Building the default book at startup
-    /// makes it immediately available.
-    ///
-    /// The entrypoint re-syncs `static/theme` and the image-owned
-    /// `static/src/index.md` from the image on every boot, so after an image
-    /// upgrade that ships a new theme or a new index page, the already-built
-    /// `static/book` still carries the old one until this check rebuilds it.
-    /// Without those comparisons the reader would serve the stale CSS or the
-    /// stale index page until the next content build.
-    ///
-    /// Failures are logged and swallowed: the first user action builds the
-    /// book anyway, and a failed build must never prevent the API from coming
-    /// up.
+    /// Build the book at startup if it is missing or its theme is stale
+    /// (see `startup_build_note`). Failures are logged and
+    /// swallowed: the first user action builds the book anyway.
     pub fn ensure_initial_book(&self) {
         if self.startup_build_note().is_none() {
             return;
@@ -441,20 +401,16 @@ impl Pipeline {
     }
 
     /// Build note if the startup book needs (re)building, else `None`.
-    ///
-    /// Two staleness checks, both cheap:
-    /// - **Upgrade refresh**: the generated site (including `manage.html`) is
-    ///   rendered by the backend binary, so a book built by an older binary is
-    ///   stale even when its theme matches — e.g. after an image upgrade that
-    ///   changes the generator. The fingerprint recorded at the last successful
-    ///   build detects this; books predating the mechanism (no record) always
-    ///   trigger a refresh, and an un-fingerprintable binary is treated as
-    ///   stale rather than silently trusted.
-    /// - **Theme refresh**: a successful build copies `static/theme` verbatim
-    ///   into `book/theme` (see [`crate::sitegen`]), so comparing the two
-    ///   content fingerprints is an exact test for "the image's theme is newer
-    ///   than the last build". A missing `book/theme` (older build)
-    ///   fingerprints as empty and therefore always triggers a rebuild.
+    /// Staleness checks (all cheap):
+    /// - **Upgrade refresh**: the generated site is rendered by the backend
+    ///   binary, so a book built by an older binary is stale; the fingerprint
+    ///   recorded at the last successful build detects this. No record (or an
+    ///   un-fingerprintable binary) means stale.
+    /// - **Theme refresh**: comparing the content fingerprints of
+    ///   `static/theme` and `book/theme`; a missing `book/theme` fingerprints
+    ///   as empty and always triggers a rebuild.
+    /// - **Seed page refresh**: the image-owned `static/src/index.md` changed
+    ///   since the last build.
     fn startup_build_note(&self) -> Option<String> {
         let static_dir = self.coordinator.static_dir();
         let book = static_dir.join("book");
@@ -490,10 +446,7 @@ impl Pipeline {
         Some(format!("initial build ({} refresh)", reasons.join(" + ")))
     }
 
-    // --- paper pipeline ----------------------------------------------------------
-
     /// The paper already stored from these exact bytes, if any.
-    ///
     /// A digest row whose paper is gone is not a duplicate: the delete path
     /// purges digests, so this only guards against a half-removed row and
     /// lets the upload proceed rather than 409 on a phantom record.
@@ -521,17 +474,11 @@ impl Pipeline {
     }
 
     /// Overwrite a paper: ingest these bytes as a replacement of `target`,
-    /// removing the stored item only when the replacement commits.
-    ///
-    /// This is the replacement the duplicate page offers. The new item goes
-    /// through dedup, the LLM passes and the staged build like any upload;
-    /// the identity checks treat the item being replaced as no conflict,
-    /// because its DOI and byte digest are the very keys being replaced, and
-    /// a slug its metadata yields is reused, so an updated edition of the
-    /// same paper keeps its URL. A failed replacement changes nothing: the
-    /// stored paper, its file and its digest all stay. A target whose row
-    /// is gone degrades to a plain ingestion; a target whose slug now
-    /// belongs to a *different* item is rejected with
+    /// removing the stored item only when the replacement commits. The item
+    /// being replaced is no conflict (its DOI and digest are the keys being
+    /// replaced); a failed replacement changes nothing; a target whose row
+    /// is gone degrades to a plain ingestion; a target whose slug now belongs
+    /// to a *different* item is rejected with
     /// [`PipelineError::StaleReplacement`] (see [`ReplaceTarget`]).
     pub fn replace_paper(
         &self,
@@ -556,14 +503,10 @@ impl Pipeline {
         if pdf_bytes.is_empty() {
             return Err(PaperError("empty upload".into()).into());
         }
-        // 0. Byte-identity dedup. The digest covers the *uploaded bytes*, so
-        //    LLM summarization/cleanup nondeterminism cannot affect it, and it
-        //    runs before extraction: a re-upload of a file that is already in
-        //    the book is rejected without parsing it or running any LLM pass.
-        //    This is the dedup for papers whose metadata carries no DOI, where
-        //    the DOI check below cannot fire. A match on the item being
-        //    replaced is no conflict — those bytes are what it is being
-        //    replaced with.
+        // 0. Byte-identity dedup, before extraction: a re-upload of bytes
+        //    already in the book is rejected without parsing or any LLM pass.
+        //    This is the dedup for papers whose metadata carries no DOI. A
+        //    match on the item being replaced is no conflict.
         let digest = digest_hex(pdf_bytes);
         if let Some(existing) = self.find_duplicate_paper(&digest)? {
             if replace_slug != Some(existing.slug.as_str()) {
@@ -571,10 +514,8 @@ impl Pipeline {
             }
         }
 
-        // 1. Extract (no tree access, outside the lock). Plain text feeds the
-        //    metadata heuristics and the summarizer; structured Markdown is
-        //    what the reader page shows. One open document serves all three
-        //    derivations (the Python original re-opened per call).
+        // 1. Extract (no tree access, outside the lock). One open document
+        //    serves the text layer and the Markdown derivations.
         let doc =
             PdfDoc::open(pdf_bytes).map_err(|e| PaperError(format!("could not read PDF: {e}")))?;
         let all_text = doc.extract_text();
@@ -585,18 +526,14 @@ impl Pipeline {
             .extract_metadata()
             .map_err(|e| PaperError(format!("could not read PDF: {e}")))?;
 
-        // 2. Optional LLM repair of weak metadata (may be slow; still outside
-        //    the lock). Only fields the heuristics left missing or at a junk
-        //    default are asked for, and each reply value is validated, so the
-        //    heuristic values can only ever be improved, never degraded. The
-        //    repaired metadata must feed every later step — in particular the
-        //    DOI dedup, so a recovered DOI can still trigger a 409.
+        // 2. Optional LLM repair of weak metadata (may be slow; still
+        //    outside the lock). The repaired metadata feeds every later step,
+        //    in particular the DOI dedup below.
         if self.pass_enabled(AiPass::MetadataRepair) {
             if let Some(repairer) = &self.repairer {
                 match repairer.repair(&doc.first_page_text(), &doc.raw_info(), &meta) {
                     Some(repaired) => meta = repaired,
-                    // `repair` also returns None when there was nothing weak to
-                    // fix, so only warn when fields are still missing.
+                    // `repair` also returns None when nothing was weak.
                     None if !weak_fields(&meta).is_empty() => {
                         tracing::warn!("Paper {} published with unrepaired metadata", meta.title);
                     }
@@ -605,9 +542,8 @@ impl Pipeline {
             }
         }
 
-        // 3. Early DOI dedup (fast fail before slow LLM passes; re-checked
-        //    under `self.lock` before commit so concurrent uploads race-safe).
-        //    The item being replaced carries the DOI by definition.
+        // 3. Early DOI dedup (fast fail before the slow LLM passes;
+        //    re-checked under the lock before commit).
         if let Some(existing) = self.db.find_paper_by_doi(&meta.doi)? {
             if replace_slug != Some(existing.slug.as_str()) {
                 return Err(PipelineError::DuplicatePaper(Box::new(existing)));
@@ -628,11 +564,9 @@ impl Pipeline {
         }
 
         // 5. Optional LLM cleanup of the extracted Markdown body (may be
-        //    slow; still outside the lock). A failed or suspicious reply
-        //    keeps the raw body, so cleanup can never lose or alter content.
-        //    An adjusted body is disclosed on the page; the measured notice
-        //    against the original is published only while its own switch is
-        //    on, so hiding it never hides that the text was adjusted.
+        //    slow; still outside the lock). A failed or suspicious reply keeps
+        //    the raw body. An adjusted body is disclosed on the page; the
+        //    measured notice is published only while its own switch is on.
         let mut body_adjusted = false;
         let mut cleanup_notice = None;
         if self.pass_enabled(AiPass::MarkdownCleanup) {
@@ -650,13 +584,11 @@ impl Pipeline {
             }
         }
 
-        // 6. Stage -> swap the rows -> write markdown -> build -> commit. The
-        //    DB row is inserted before the build (inside the lock) because the
-        //    SUMMARY refresh derives its paper list from the database; without
-        //    the row the new paper would be missing from SUMMARY.md and its
-        //    page would only appear after the *next* build. On failure the row
+        // 6. Stage -> swap the rows -> write markdown -> build -> commit.
+        //    The DB row is inserted before the build because the SUMMARY
+        //    refresh derives its lists from the database. On failure the row
         //    is rolled back and, for a replacement, the replaced item
-        //    restored, so the book and the database stay consistent.
+        //    restored.
         let has_summary = summary.is_some();
         let (slug, paper) = {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -690,10 +622,7 @@ impl Pipeline {
                 created_at: utc_now_iso(),
             };
             // The stale-target check belongs here: under this lock and before
-            // any mutation, the row at the target slug must still be the item
-            // this run collided with. A slug is reused once its row is gone,
-            // so a confirmation left open across a delete-and-reuse would
-            // otherwise destroy the *newer* item (see [`ReplaceTarget`]).
+            // any mutation (see [`ReplaceTarget`]).
             if let Some(target) = replace.as_ref() {
                 if let Some(row) = self.db.get_paper(&target.slug)? {
                     if row.id != target.id {
@@ -710,16 +639,11 @@ impl Pipeline {
                 )),
                 None => None,
             };
-            // Stage first: staging is fallible I/O, and no row exists yet, so
-            // a staging failure leaves no database footprint at all — the
-            // upload can simply be retried. Everything from here on sits
-            // inside one rollback scope: on failure the work dir is discarded,
-            // the new row and its digest are removed, and the replaced item
-            // (if this scope had taken it out) is restored.
+            // Stage first: a staging failure leaves no database footprint at
+            // all. Everything from here on sits inside one rollback scope.
             let work = self.coordinator.stage()?;
             let result = (|| -> Result<(), PipelineError> {
-                // Journal first: from here the database can run ahead of the
-                // files, and a crash is reconciled at startup from this
+                // Journal first: a crash is reconciled at startup from this
                 // snapshot (see `reconcile_publication`).
                 self.db.begin_publication(if replace.is_some() {
                     "replace_paper"
@@ -762,18 +686,15 @@ impl Pipeline {
                 // Record the rollback intent before touching rows: a crash
                 // here must not let startup recovery read a retained
                 // publication marker as "the new generation is authoritative"
-                // while the database goes back (audit F18). Best effort — a
-                // database that cannot record the intent cannot roll itself
-                // back either.
+                // while the database goes back. Best effort.
                 if let Err(intent) = self.db.set_publication_rolling_back() {
                     tracing::error!("could not record the rollback intent: {intent}");
                 }
                 self.coordinator.discard(&work);
                 let _ = self.db.delete_digests_for(DigestKind::Paper, &slug);
                 let _ = self.db.delete_paper(&slug);
-                // Put the replaced item back, but only if this scope actually
-                // took it out (best effort — a failing database cannot roll
-                // itself back).
+                // Put the replaced item back, but only if this scope took it
+                // out (best effort).
                 if let Some((Some((old_paper, had_summary)), old_digest)) = previous {
                     if self.db.get_paper(&old_paper.slug)?.is_none() {
                         if let Err(rollback) = self.db.insert_paper(&old_paper, had_summary) {
@@ -861,7 +782,6 @@ impl Pipeline {
     }
 
     /// Rename a paper (title only; the slug and file name stay fixed).
-    ///
     /// The markdown heading in the staged tree is rewritten and the database
     /// row updated before the build, so the rebuilt SUMMARY sections already
     /// carry the new title. Returns `Ok(false)` when the slug is unknown, and
@@ -905,27 +825,17 @@ impl Pipeline {
         Ok(true)
     }
 
-    // --- web article pipeline ------------------------------------------------------
-
-    /// Fetch a web article by URL and publish it into the book.
-    ///
-    /// The extracted article body is the content itself, so (unlike papers)
-    /// no LLM summarization or Markdown cleanup is applied. Fetching happens
-    /// outside the lock; only the stage/build/commit section is serialized,
-    /// matching the paper flow.
+    /// Fetch a web article by URL and publish it into the book. Unlike
+    /// papers, no LLM passes are applied: the extracted body is the content
+    /// itself.
     pub fn publish_web_article(&self, url: &str) -> Result<WebOutcome, PipelineError> {
         self.publish_web_article_inner(url, None)
     }
 
     /// Overwrite a web article: fetch the URL again and publish it as a
     /// replacement of `target`, removing the stored item only when the
-    /// replacement commits.
-    ///
-    /// See [`Pipeline::replace_paper`] for the shared semantics: the item
-    /// being replaced is no conflict, a failed replacement changes nothing
-    /// (a fetch that fails leaves the archived copy standing), a target
-    /// whose row is gone degrades to a plain publication, and a stale target
-    /// is rejected with [`PipelineError::StaleReplacement`].
+    /// replacement commits. See [`Pipeline::replace_paper`] for the shared
+    /// semantics.
     pub fn replace_web_article(
         &self,
         url: &str,
@@ -1043,9 +953,7 @@ impl Pipeline {
                 // Record the rollback intent before touching rows: a crash
                 // here must not let startup recovery read a retained
                 // publication marker as "the new generation is authoritative"
-                // while the database goes back (audit F18). Best effort — a
-                // database that cannot record the intent cannot roll itself
-                // back either.
+                // while the database goes back. Best effort.
                 if let Err(intent) = self.db.set_publication_rolling_back() {
                     tracing::error!("could not record the rollback intent: {intent}");
                 }
@@ -1106,7 +1014,6 @@ impl Pipeline {
     }
 
     /// Rename a web article (title only; the slug and file name stay fixed).
-    ///
     /// Same protocol as [`Pipeline::rename_paper`]: the markdown heading is
     /// rewritten and the database row updated before the build so the rebuilt
     /// SUMMARY sections carry the new title. Returns `Ok(false)` when the slug
@@ -1149,19 +1056,13 @@ impl Pipeline {
         Ok(true)
     }
 
-    // --- document pipeline ---------------------------------------------------------
-
-    /// Ingest an uploaded document and publish it into the book.
-    ///
-    /// `.md`/`.txt` are stored as-is; the office formats and EPUB are
-    /// converted by the converter sidecar (outside the lock, like paper
-    /// extraction and article fetching). PDFs are not documents — they are
-    /// refused here and belong to [`Pipeline::process_paper`].
-    ///
-    /// Documents have no natural unique key (no DOI/URL), so a re-upload of
-    /// *different* bytes gets the next free slug suffix. Byte-identical
-    /// re-uploads are still rejected: the digest of the uploaded bytes is the
-    /// document's dedup key, checked before the (potentially slow) conversion.
+    /// Ingest an uploaded document and publish it into the book. `.md`/`.txt`
+    /// are stored as-is; the office formats and EPUB go through the converter
+    /// sidecar (outside the lock). PDFs are refused here — they belong to
+    /// [`Pipeline::process_paper`].
+    /// The digest of the uploaded bytes is the dedup key, checked before the
+    /// (potentially slow) conversion; a re-upload of *different* bytes gets
+    /// the next free slug suffix.
     pub fn process_document(
         &self,
         filename: &str,
@@ -1172,12 +1073,7 @@ impl Pipeline {
 
     /// Overwrite a document: ingest these bytes as a replacement of
     /// `existing_slug`, removing the stored item only when the replacement
-    /// commits.
-    ///
-    /// See [`Pipeline::replace_paper`] for the shared semantics: a failed
-    /// conversion leaves the stored document untouched, a target whose row
-    /// is gone degrades to a plain ingestion, and a stale target is
-    /// rejected with [`PipelineError::StaleReplacement`].
+    /// commits. See [`Pipeline::replace_paper`] for the shared semantics.
     pub fn replace_document(
         &self,
         filename: &str,
@@ -1356,9 +1252,7 @@ impl Pipeline {
                 // Record the rollback intent before touching rows: a crash
                 // here must not let startup recovery read a retained
                 // publication marker as "the new generation is authoritative"
-                // while the database goes back (audit F18). Best effort — a
-                // database that cannot record the intent cannot roll itself
-                // back either.
+                // while the database goes back. Best effort.
                 if let Err(intent) = self.db.set_publication_rolling_back() {
                     tracing::error!("could not record the rollback intent: {intent}");
                 }
@@ -1454,7 +1348,6 @@ impl Pipeline {
     }
 
     /// Rename a document (title only; the slug and file name stay fixed).
-    ///
     /// Same protocol as [`Pipeline::rename_paper`]: the markdown heading is
     /// rewritten and the database row updated before the build so the rebuilt
     /// SUMMARY sections carry the new title. Returns `Ok(false)` when the
@@ -1497,10 +1390,7 @@ impl Pipeline {
         Ok(true)
     }
 
-    // --- internals -----------------------------------------------------------------
-
     /// Rebuild the book after a settings change.
-    ///
     /// `manage.html` is a build artifact, so the AI tickboxes only show their
     /// new state once the book has been regenerated.
     pub fn rebuild_for_settings(&self, note: &str) -> Result<(), PipelineError> {
@@ -1510,18 +1400,10 @@ impl Pipeline {
     }
 
     /// Refresh SUMMARY managed sections, run the site generator, swap the book in.
-    ///
     /// The build is recorded in the database in both the success and error
-    /// cases so the admin UI always knows the last attempt.
-    ///
-    /// The SUMMARY entries are derived from the database, but the Markdown
-    /// content lives in the static tree. When the two are out of sync — e.g.
-    /// the static volume was recreated while the data volume and its rows
-    /// survived — the rows whose files are absent would point SUMMARY at
-    /// missing targets and fail the whole build, leaving the reader with no
-    /// book at all. Such rows are skipped (with a warning) so every build
-    /// reflects only the content that actually exists; the rows themselves
-    /// are kept, so the admin UI can still list and clean them up.
+    /// cases. Rows whose Markdown file is absent from the static tree are
+    /// skipped (with a warning) rather than failing the whole build; the rows
+    /// themselves are kept so the admin UI can list and clean them up.
     fn build_and_commit(&self, work: &Path, note: &str) -> Result<(), PipelineError> {
         let staged_src = work.join("static").join("src");
         let mut paper_entries: Vec<(String, String)> = Vec::new();
@@ -1613,30 +1495,25 @@ impl Pipeline {
 
 /// Reconcile a publication the previous process left between the database
 /// and the files, before any write is accepted.
-///
-/// A pipeline operation journals a snapshot of the record tables before its
-/// first mutation ([`Database::begin_publication`]); a crash mid-operation
-/// leaves that journal behind, and the journal's phase plus the filesystem
-/// evidence decide what it means:
-///
-/// * phase `rolling_back`
-///   ([`JOURNAL_PHASE_ROLLING_BACK`]): the failed operation was putting its
-///   database changes back — the previous generation is authoritative, so
-///   the snapshot is restored regardless of the marker. Startup recovery
-///   has already retracted the files to that generation (see
+/// Every mutating operation journals a snapshot of the record tables before
+/// its first mutation ([`Database::begin_publication`]); a crash
+/// mid-operation leaves that journal behind, and the journal's phase plus
+/// the filesystem evidence decide what it means. A blocked recovery (a
+/// failed compensation; see the coordinator) leaves the journal untouched:
+/// commits are refused anyway while the filesystem truth is unknown, and a
+/// failing resolve or revert blocks publication too.
+/// * phase `rolling_back` ([`JOURNAL_PHASE_ROLLING_BACK`]): the failed
+///   operation was putting its database changes back — the previous
+///   generation is authoritative, so the snapshot is restored regardless of
+///   the marker (startup recovery has already retracted the files; see
 ///   [`BookCoordinator::new_with_journal`]);
-/// * otherwise, a pending publication marker survived startup recovery
+/// * a pending publication marker survived startup recovery
 ///   ([`BookCoordinator::recovery_saw_marker`]): the interrupted swap was
-///   completed, so the live tree holds the new generation and the database
-///   describes it — the journal is resolved;
-/// * otherwise, no marker: no rename began, so the live tree is still the
-///   previous generation while the database is ahead of it — the snapshot
-///   is restored, putting the database back where the files are.
-///
-/// A blocked recovery (a failed compensation, see the coordinator) leaves
-/// the journal untouched: commits are refused anyway, and the filesystem
-/// truth is unknown. A failing resolve or revert blocks publication too —
-/// the database cannot be trusted to build on until the state clears.
+///   completed, so the live tree holds the new generation — the journal is
+///   resolved;
+/// * no marker: no rename began, so the database is ahead of the files —
+///   the snapshot is restored, putting the database back where the files
+///   are.
 pub fn reconcile_publication(db: &Database, coordinator: &BookCoordinator) {
     let pending = match db.pending_publication() {
         Ok(pending) => pending,
@@ -1687,7 +1564,6 @@ pub fn reconcile_publication(db: &Database, coordinator: &BookCoordinator) {
 }
 
 /// SHA-256 hex digest of an uploaded byte stream, the `content_digests` key.
-///
 /// Also the key the API stashes a rejected upload under, so that a duplicate
 /// page can offer to replace the stored item without the browser having to
 /// send the bytes a second time.
@@ -1758,7 +1634,6 @@ fn unique_document_slug(
 }
 
 /// Rewrite the first `# ` heading of a generated Markdown document.
-///
 /// Both document builders emit the title as the first line (`# {title}`).
 /// When the file is absent (see [`Pipeline::build_and_commit`] for the
 /// out-of-sync case) or no longer starts with a level-1 heading, nothing is
@@ -1801,7 +1676,6 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 /// Content fingerprint of a theme tree: relative path -> sha256 hex.
-///
 /// Missing directory -> empty fingerprint (an older build without `book/theme`
 /// therefore always triggers the startup refresh). Unreadable files are
 /// skipped.
@@ -1845,7 +1719,6 @@ fn theme_fingerprint(theme_dir: &Path) -> std::collections::BTreeMap<String, Str
 }
 
 /// Content fingerprint of the running backend binary: sha256 hex of its bytes.
-///
 /// The backend renders the whole generated site (including `manage.html`), so
 /// an image upgrade that changes the generator invalidates every book built by
 /// the previous binary. [`read_build_fingerprint`] compares the record of the
@@ -1862,7 +1735,6 @@ fn build_fingerprint_path(data_dir: &Path) -> PathBuf {
 }
 
 /// The image-owned page under `static/src`, relative to that directory.
-///
 /// It is documentation rather than user content: nothing edits it through the
 /// API, so the entrypoint re-syncs it from the image on every boot the way it
 /// re-syncs the theme. Unlike the theme the book does not carry a copy of the
@@ -1871,7 +1743,6 @@ fn build_fingerprint_path(data_dir: &Path) -> PathBuf {
 const SEED_INDEX: &str = "src/index.md";
 
 /// Content fingerprint of the image-owned seed pages, sha256 hex.
-///
 /// A page that is missing or unreadable fingerprints as the digest of nothing,
 /// so a seed that appears later counts as a change rather than as a match.
 fn seed_index_fingerprint(static_dir: &Path) -> String {
@@ -1894,7 +1765,6 @@ fn read_seed_fingerprint(data_dir: &Path) -> Option<String> {
 }
 
 /// Record the seed fingerprint after a successful build.
-///
 /// Like [`record_build_fingerprint`], only a successful build records: a
 /// failure would otherwise leave the book believed current.
 fn record_seed_fingerprint(data_dir: &Path, static_dir: &Path) {
@@ -1913,7 +1783,6 @@ fn read_build_fingerprint(data_dir: &Path) -> Option<String> {
 }
 
 /// Record the current binary's fingerprint after a successful build.
-///
 /// Only successful builds record: a failed build would otherwise make the
 /// startup check believe the stale book is current and never refresh it.
 /// Recording failures are logged, never fatal — the next startup would simply

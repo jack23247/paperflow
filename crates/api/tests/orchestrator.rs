@@ -1,9 +1,7 @@
-//! Tests for the Pipeline: papers, web articles and builds.
-//!
-//! Port of `backend/tests/test_orchestrator.py`. All tests are hermetic:
-//! builds run the in-process site generator against the staged tree (see
-//! `common`), and web-article fetching is injected via the `web_fetcher`
-//! hook. The cleaner/repairer fakes go through the same trait seams the
+//! Tests for the Pipeline: papers, web articles and builds. All tests are
+//! hermetic: builds run the in-process site generator against the staged tree
+//! (see `common`), web-article fetching is injected via the `web_fetcher`
+//! hook, and the cleaner/repairer fakes go through the same trait seams the
 //! production components use.
 
 mod common;
@@ -26,9 +24,7 @@ use paperflow_core::db::{Database, JOURNAL_PHASE_ROLLING_BACK};
 use paperflow_core::models::{DigestKind, FetchedArticle, PaperMetadata, PaperRecord, WebRecord};
 use tempfile::TempDir;
 
-// --- Fakes ------------------------------------------------------------------------
-
-/// The success fetcher the Python tests inject via `lambda u: (_article(u), "")`.
+/// A success fetcher: always returns a synthetic article for the URL.
 struct ArticleFetcher {
     title: &'static str,
 }
@@ -92,8 +88,7 @@ impl Cleaner for FakeCleaner {
     }
 }
 
-/// The field replacements a [`FakeRepairer`] applies (the Python
-/// `dataclasses.replace(meta, **replacements)` calls).
+/// The field replacements a [`FakeRepairer`] applies.
 enum Replacement {
     /// A failed repair: keep the heuristic values.
     None,
@@ -156,8 +151,6 @@ impl Repairer for FakeRepairer {
         }
     }
 }
-
-// --- Harness ------------------------------------------------------------------------
 
 /// The conftest trio (settings + db + coordinator) plus a wired pipeline.
 struct Harness {
@@ -259,8 +252,7 @@ fn read(path: &std::path::Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// The work dir after a commit must hold no scratch state (Python asserts
-/// `list(settings.work_dir.iterdir()) == []` / no `*/static` staged dirs).
+/// The work dir after a commit must hold no scratch state.
 fn assert_work_clean(harness: &Harness) {
     let work = harness.settings.work_dir();
     if !work.exists() {
@@ -275,8 +267,6 @@ fn assert_work_clean(harness: &Harness) {
         );
     }
 }
-
-// --- TestProcessPaper ----------------------------------------------------------------
 
 #[test]
 fn happy_path_publishes_paper() {
@@ -313,10 +303,8 @@ fn happy_path_publishes_paper() {
         .join("papers")
         .join(format!("{}.html", outcome.paper.slug));
     assert!(built_page.is_file());
-    // The new paper is listed in the live SUMMARY.md *immediately*: its page
-    // must be servable right after upload, not only after the next build
-    // (regression: the DB row must exist before the build so the SUMMARY
-    // refresh can include the paper).
+    // The new paper is listed in the live SUMMARY.md *immediately*: the DB
+    // row must exist before the build so the SUMMARY refresh can include it.
     let summary = read(&h.settings.static_dir.join("src").join("SUMMARY.md"));
     assert!(summary.contains(&format!(
         "- [{}](papers/{}.md)",
@@ -389,9 +377,8 @@ fn duplicate_doi_rejected() {
 
 #[test]
 fn duplicate_bytes_rejected_without_a_doi() {
-    // The regression this fixes: a paper with no DOI in its metadata used to be
-    // ingested twice (the slug just gained a `-2` suffix), so re-uploading an
-    // already-uploaded paper looked like a success.
+    // Byte-identity dedup must catch a paper with no DOI in its metadata: a
+    // re-upload of the same bytes is rejected, not ingested a second time.
     let h = paper_harness();
     let pdf = build_pdf(
         &["No DOI In Here", "A. Singh", "2017", "Some body text."],
@@ -493,8 +480,6 @@ fn failed_build_does_not_publish_and_never_corrupts_book() {
     assert_work_clean(&h);
 }
 
-// --- Staging-failure rollback -----------------------------------------------------------
-
 /// Sabotage staging by replacing the work dir with a plain file: every
 /// `stage()` call then fails deterministically at `create_dir_all` (which
 /// hits a non-directory) without depending on process permissions.
@@ -520,9 +505,7 @@ fn a_staging_failure_leaves_no_paper_row_or_digest_behind() {
     assert!(matches!(err, PipelineError::Build(_)), "{err:?}");
 
     // Neither the row nor its dedup digest survives: the same bytes can be
-    // uploaded again as soon as staging works. (Regression: staging used to
-    // sit outside the rollback, and a ghost row plus digest blocked the
-    // retry as a duplicate of a file that was never written.)
+    // uploaded again as soon as staging works.
     assert!(h.db.list_papers().unwrap().is_empty());
     fix_staging(&h);
     assert!(h.pipeline.process_paper(&pdf).is_ok());
@@ -568,8 +551,6 @@ fn a_staging_failure_leaves_no_document_row_or_digest_behind() {
         .process_document("note.md", b"# Note\n\nbody\n")
         .is_ok());
 }
-
-// --- Replacement safety -------------------------------------------------------------------
 
 /// A fetcher that answers the first URL it sees and fails every later fetch,
 /// so a published article can be replaced by a fetch that goes down.
@@ -739,17 +720,13 @@ fn a_replacement_of_the_same_title_keeps_the_slug_and_swaps_the_content() {
     assert!(h.pipeline.process_paper(&first_pdf).is_ok());
 }
 
-// --- Stale replacement targets -------------------------------------------------------------
-
 #[test]
 fn a_stale_replacement_never_touches_the_item_that_reused_the_slug() {
-    // The audit's scenario: a confirmation left open while the original is
-    // deleted and its slug taken by a *different* item. The target is bound
-    // to the stored row's immutable id — never the slug alone, and no longer
-    // `created_at`, which only distinguishes rows to the second — so the
-    // stale confirmation is rejected, the newer item survives, and a fresh
-    // confirmation for the newer row still works. Whether the two records
-    // share a whole second is irrelevant; see the db-level fixture in
+    // A confirmation left open while the original is deleted and its slug
+    // taken by a *different* item. The target is bound to the stored row's
+    // immutable id — never the slug alone — so the stale confirmation is
+    // rejected, the newer item survives, and a fresh confirmation for the
+    // newer row still works. See the db-level fixture in
     // `test_db.rs` for the forced same-timestamp collision.
     let h = paper_harness();
     let first_pdf = build_pdf(
@@ -1089,7 +1066,7 @@ fn repaired_doi_triggers_duplicate_rejection() {
     // The second upload has different heuristic metadata (empty DOI), but its
     // repaired DOI collides with the first paper's — a recovered DOI must
     // still trigger the duplicate rejection. The second pipeline runs against
-    // the same database (Python: a fresh `make_pipeline` on the same db).
+    // the same database, with a fresh coordinator.
     let repairer = FakeRepairer::new(Replacement::Doi(first.paper.doi.clone()));
     let coordinator = BookCoordinator::new(&h.settings).unwrap();
     let pipeline = Pipeline::with_components(
@@ -1111,8 +1088,6 @@ fn repaired_doi_triggers_duplicate_rejection() {
         other => panic!("expected DuplicatePaperError, got {other:?}"),
     }
 }
-
-// --- TestDeletePaper -------------------------------------------------------------------
 
 #[test]
 fn delete_removes_file_and_row() {
@@ -1161,8 +1136,6 @@ fn delete_build_failure_rolls_back_db_row() {
     assert_eq!(last.status, "error");
 }
 
-// --- TestRenamePaper --------------------------------------------------------------------
-
 #[test]
 fn rename_updates_heading_db_summary_and_book() {
     let h = paper_harness();
@@ -1195,7 +1168,7 @@ fn rename_updates_heading_db_summary_and_book() {
             .join(format!("{slug}.html")),
     );
     assert!(built.contains("New Title"));
-    // The slug and file name are unchanged (v1 rename scope).
+    // The slug and file name are unchanged: rename adjusts the title only.
     assert!(h
         .settings
         .static_dir
@@ -1251,8 +1224,6 @@ fn rename_build_failure_rolls_back_title() {
     let last = h.db.last_build().unwrap().unwrap();
     assert_eq!(last.status, "error");
 }
-
-// --- TestPublishWebArticle ----------------------------------------------------------------
 
 #[test]
 fn web_happy_path_publishes_article() {
@@ -1366,8 +1337,6 @@ fn web_failed_build_rolls_back_row_and_discards_work() {
     assert_work_clean(&h);
 }
 
-// --- TestDeleteWebArticle ------------------------------------------------------------------
-
 #[test]
 fn web_delete_removes_file_and_row() {
     let h = default_harness();
@@ -1418,8 +1387,6 @@ fn web_delete_build_failure_rolls_back_db_row() {
     let last = h.db.last_build().unwrap().unwrap();
     assert_eq!(last.status, "error");
 }
-
-// --- TestRenameWebArticle -------------------------------------------------------------------
 
 #[test]
 fn web_rename_updates_heading_db_summary_and_book() {
@@ -1510,8 +1477,6 @@ fn web_rename_build_failure_rolls_back_title() {
     let last = h.db.last_build().unwrap().unwrap();
     assert_eq!(last.status, "error");
 }
-
-// --- Locked rollback snapshots ---------------------------------------------------------------
 
 #[test]
 fn web_delete_failure_restores_the_title_as_of_the_lock() {
@@ -1607,8 +1572,6 @@ fn concurrent_rename_and_delete_never_interleave_a_stale_rollback() {
     }
 }
 
-// --- TestStatus ------------------------------------------------------------------------------
-
 #[test]
 fn status_counts_and_ok() {
     let h = paper_harness();
@@ -1640,8 +1603,6 @@ fn status_counts_and_ok() {
     assert_eq!(last.status, "success");
 }
 
-// --- TestEnsureInitialBook --------------------------------------------------------------------
-
 #[test]
 fn initial_book_builds_on_fresh_volume() {
     let h = paper_harness();
@@ -1662,12 +1623,10 @@ fn initial_book_builds_on_fresh_volume() {
 
 #[test]
 fn initial_book_builds_even_when_db_rows_have_no_markdown() {
-    // Regression: static volume recreated while the data volume survived.
-    //
-    // The startup build derives SUMMARY entries from the database, but the
-    // Markdown content lives in the static tree. Rows whose files are gone
-    // must be skipped (with a warning) instead of failing the whole build and
-    // leaving the reader with nothing to serve.
+    // Static volume recreated while the data volume survived: the startup
+    // build derives SUMMARY entries from the database, so rows whose Markdown
+    // files are gone must be skipped (with a warning) instead of failing the
+    // whole build and leaving the reader with nothing to serve.
     let h = paper_harness();
     h.db.insert_web_article(&WebRecord {
         id: 0,
@@ -1722,12 +1681,10 @@ fn initial_book_build_failure_is_swallowed_and_nothing_servable() {
 
 #[test]
 fn initial_book_rebuilds_when_live_theme_is_newer() {
-    // Image upgrade: entrypoint re-syncs static/theme, built book is stale.
-    //
-    // Regression for the CSS-kept-returning bug: after `up --build` the fresh
-    // volume's `static/theme` holds the image's new CSS, but the `book/theme`
-    // baked into the last build is the old one. The startup build must refresh
-    // it instead of no-op'ing on `book/` existing.
+    // Image upgrade: the fresh volume's `static/theme` holds the image's new
+    // CSS while the `book/theme` baked into the last build is the old one.
+    // The startup build must refresh it instead of no-op'ing on `book/`
+    // existing.
     let h = paper_harness();
     h.pipeline.ensure_initial_book();
     let live_css = h.settings.static_dir.join("theme").join("style.css");
@@ -1776,18 +1733,13 @@ fn initial_book_rebuilds_when_book_theme_is_missing() {
     );
 }
 
-// --- TestEnsureInitialBookUpgradeRefresh ------------------------------------------------------
-
 #[test]
 fn initial_book_rebuilds_when_the_recorded_build_fingerprint_is_stale() {
-    // Regression: the served manage.html lagged the binary.
-    //
     // The generated site (including manage.html) is rendered by the backend
     // binary, so a book built by an older binary is stale even when its
-    // theme matches — e.g. after an image upgrade that adds a manage-page
-    // form. A recorded fingerprint differing from the running binary must
-    // trigger the startup refresh, and the refresh must record the current
-    // fingerprint so the following startup is a no-op again.
+    // theme matches. A recorded fingerprint differing from the running
+    // binary must trigger the startup refresh, and the refresh must record
+    // the current fingerprint so the following startup is a no-op again.
     let h = paper_harness();
     h.pipeline.ensure_initial_book();
     let builds_after_first = h.db.recent_builds(100).unwrap().len();
@@ -1997,8 +1949,6 @@ fn concurrent_same_title_papers_without_doi_get_distinct_slugs() {
     slugs.sort();
     assert_eq!(slugs, vec!["same-title", "same-title-2"]);
 }
-
-// --- TestProcessDocument ---------------------------------------------------------------
 
 #[test]
 fn markdown_and_text_documents_are_stored_as_is() {
@@ -2280,8 +2230,6 @@ fn document_failed_build_rolls_back_row_and_discards_work() {
     assert_work_clean(&h);
 }
 
-// --- TestDeleteDocument --------------------------------------------------------------------
-
 #[test]
 fn document_delete_removes_file_and_row() {
     let h = paper_harness();
@@ -2331,8 +2279,6 @@ fn document_delete_build_failure_rolls_back_db_row() {
     let last = h.db.last_build().unwrap().unwrap();
     assert_eq!(last.status, "error");
 }
-
-// --- TestRenameDocument ---------------------------------------------------------------------
 
 #[test]
 fn document_rename_updates_heading_db_summary_and_book() {
@@ -2406,8 +2352,6 @@ fn document_rename_build_failure_rolls_back_title() {
     assert_eq!(last.status, "error");
 }
 
-// --- Publication journal (crash consistency) ------------------------------------------------
-
 /// Recursive directory copy, for hand-building a staged generation.
 fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
     if src.is_file() {
@@ -2424,11 +2368,11 @@ fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
 
 #[test]
 fn a_crash_between_the_database_and_the_files_is_reverted_on_restart() {
-    // The audit's scenario: a replacement deletes the old row and inserts
-    // the new one *before* the build, and the process dies before the
-    // publication marker is written, so the in-process rollback never runs.
-    // The crash state is the journal snapshot plus the mutated rows, and a
-    // restart puts the database back where the files are.
+    // A replacement deletes the old row and inserts the new one *before*
+    // the build, and the process dies before the publication marker is
+    // written, so the in-process rollback never runs. The crash state is the
+    // journal snapshot plus the mutated rows, and a restart puts the
+    // database back where the files are.
     let h = paper_harness();
     let pdf = build_pdf(
         &["Edition One", "first body text"],
@@ -2600,10 +2544,10 @@ fn a_crash_mid_swap_is_resolved_as_published_on_restart() {
 
 #[test]
 fn a_blocked_recovery_leaves_the_journal_untouched() {
-    // The sabotage the F10 tests use: `.publish.old` exists as a plain
-    // file, so recovery cannot retire the live component and blocks. While
-    // the filesystem truth is unknown the reconciliation must not touch
-    // the journal — commits are refused anyway until the state clears.
+    // Sabotage: `.publish.old` exists as a plain file, so recovery cannot
+    // retire the live component and blocks. While the filesystem truth is
+    // unknown the reconciliation must not touch the journal — commits are
+    // refused anyway until the state clears.
     let h = paper_harness();
     let pdf = build_pdf(
         &["Blocked Paper", "some body text"],
@@ -2635,14 +2579,13 @@ fn a_blocked_recovery_leaves_the_journal_untouched() {
 
 #[test]
 fn a_rollback_underway_is_retracted_never_cemented_as_published() {
-    // The F18 shape end to end: a commit fails *after* its swap ran and
-    // its compensation fails while restoring — the marker survives, the
-    // live tree is left holding the rejected generation while the
-    // pipeline's compensation rolls the database back. A restart that
-    // read the marker alone as "the swap completed" would resolve the
-    // journal and cement that torn state. The journal's rollback intent
-    // says the opposite: the files are retracted to the previous
-    // generation and the journal is reverted.
+    // End to end: a commit fails *after* its swap ran and its compensation
+    // fails while restoring — the marker survives, the live tree is left
+    // holding the rejected generation while the pipeline's compensation
+    // rolls the database back. A restart that read the marker alone as "the
+    // swap completed" would resolve the journal and cement that torn state.
+    // The journal's rollback intent says the opposite: the files are
+    // retracted to the previous generation and the journal is reverted.
     let h = paper_harness();
     let first_pdf = build_pdf(
         &["Keeper Paper", "first body text"],

@@ -1,6 +1,5 @@
-//! Shared test fakes for the bot suite (port of the `httpx.MockTransport`
-//! scaffolding from `bot/tests/test_bot_main.py`): a scripted HTTP transport
-//! standing in for the Telegram Bot API and the Paperflow backend, plus the
+//! Shared test fakes for the bot suite: a scripted HTTP transport standing
+//! in for the Telegram Bot API and the Paperflow backend, plus the
 //! update/PDF builders and the recording sleep.
 
 use std::collections::VecDeque;
@@ -25,7 +24,7 @@ pub enum Script {
     Fail(BotError),
 }
 
-/// A recorded request (what the Python suite inspects on `httpx.Request`).
+/// A recorded request.
 #[derive(Debug, Clone)]
 pub struct Recorded {
     pub method: paperflow_bot::HttpMethod,
@@ -47,12 +46,10 @@ impl Recorded {
     }
 }
 
-/// Scripted stand-in for the HTTP layer.
-///
-/// Script entries are consumed one per request: an exhausted script replays
-/// an empty update list (an idle poll), mirroring the Python `FakeTelegram`.
-/// With `fixed` set, that single outcome is reused for every request (the
-/// Python `FakePaperflow` behavior). Every request is recorded.
+/// Scripted stand-in for the HTTP layer. Script entries are consumed one per
+/// request; an exhausted script replays an empty update list (an idle poll).
+/// With `fixed` set, that single outcome is reused for every request. Every
+/// request is recorded.
 pub struct FakeTransport {
     entries: Mutex<VecDeque<Script>>,
     fixed: Option<Result<RawResponse, BotError>>,
@@ -128,7 +125,7 @@ impl HttpTransport for FakeTransport {
 }
 
 /// A fake sleep recording delays, failing with `Stop` after `stop_after`
-/// sleeps (the Python `_recording_sleep` helper).
+/// sleeps.
 pub struct RecordingSleep {
     pub stop_after: usize,
     delays: Mutex<Vec<f64>>,
@@ -170,7 +167,7 @@ impl Sleeper for NoSleep {
     }
 }
 
-/// A sleeper that always cancels (the `asyncio.CancelledError` test).
+/// A sleeper that always cancels.
 pub struct CancellingSleep;
 
 #[async_trait]
@@ -180,9 +177,7 @@ impl Sleeper for CancellingSleep {
     }
 }
 
-// --- Update builders -----------------------------------------------------------
-
-/// Builder for the plain private-chat message updates (`_update` in Python).
+/// Builder for plain private-chat message updates.
 pub struct UpdateBuilder {
     text: Value,
     chat_id: i64,
@@ -191,8 +186,7 @@ pub struct UpdateBuilder {
 }
 
 /// Start building a message update; defaults: chat 7, sender id 1, no
-/// username. `text` may be any JSON value (the Python `_update` accepts
-/// `object` so non-string texts can be tested).
+/// username. `text` may be any JSON value.
 pub fn update(text: Value) -> UpdateBuilder {
     UpdateBuilder {
         text,
@@ -233,8 +227,8 @@ impl UpdateBuilder {
     }
 }
 
-/// Fluent builder for document-message updates (`_pdf_update` in Python);
-/// the defaults are a minimal valid PDF document message.
+/// Fluent builder for document-message updates; the defaults are a minimal
+/// valid PDF document message.
 #[derive(Default)]
 pub struct PdfArgs {
     file_id: Option<String>,
@@ -259,7 +253,7 @@ impl PdfArgs {
         }
     }
 
-    /// `None` omits the field from the document (as in the Python helper).
+    /// `None` omits the field from the document.
     pub fn file_id(mut self, file_id: Option<&str>) -> Self {
         self.file_id = file_id.map(str::to_string);
         self
@@ -323,7 +317,6 @@ pub fn pdf() -> Value {
 }
 
 /// Builder for inline-keyboard callback updates.
-///
 /// Defaults mirror [`update`]: chat 7, sender id 1, no username. The message
 /// being edited is chat 7 / message 500 unless overridden.
 pub struct CallbackBuilder {
@@ -404,18 +397,14 @@ impl CallbackBuilder {
     }
 }
 
-// --- Harness helpers -------------------------------------------------------------
-
-/// Run `handle_update` with fake Telegram + Paperflow transports (the Python
-/// `_handle` helper).
+/// Run `handle_update` with fake Telegram + Paperflow transports.
 pub async fn handle(
     settings: &BotSettings,
     tg: Arc<FakeTransport>,
     pf: Arc<FakeTransport>,
     update: &Value,
 ) {
-    // Python: `TelegramApi(settings.bot_token or "TOK", ...)` — an empty
-    // token still builds a (fake) URL.
+    // An empty token still builds a (fake) URL.
     let token = if settings.bot_token.is_empty() {
         "TOK"
     } else {
@@ -428,8 +417,8 @@ pub async fn handle(
         .expect("handle_update propagates no error");
 }
 
-/// Run `poll_loop` with fake transports (the Python `_poll` helper) and
-/// return its outcome for assertions.
+/// Run `poll_loop` with fake transports and return its outcome for
+/// assertions.
 pub async fn poll(
     settings: &BotSettings,
     tg: Arc<FakeTransport>,
@@ -441,7 +430,7 @@ pub async fn poll(
     poll_loop(settings, &api, &paperflow, sleep).await
 }
 
-/// Every `sendMessage` payload text in order (the Python `_sent_texts`).
+/// Every `sendMessage` payload text in order.
 pub fn sent_texts(tg: &FakeTransport) -> Vec<String> {
     tg.sent("sendMessage")
         .iter()
@@ -454,7 +443,7 @@ pub fn sent_texts(tg: &FakeTransport) -> Vec<String> {
         .collect()
 }
 
-/// The single `sendMessage` payload text (the Python `_sent_text`).
+/// The single `sendMessage` payload text.
 pub fn sent_text(tg: &FakeTransport) -> String {
     let messages = tg.sent("sendMessage");
     assert_eq!(messages.len(), 1, "expected exactly one sendMessage");

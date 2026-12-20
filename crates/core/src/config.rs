@@ -1,12 +1,10 @@
 //! Application configuration loaded from environment variables and `.env`.
-//!
-//! Port of `backend/config.py`. Every field maps to an environment variable
-//! (names unchanged); a `.env` file in the working directory is loaded first
-//! but never overrides real environment variables.
+//! A `.env` file in the working directory is loaded first but never
+//! overrides real environment variables.
 
 use std::path::{Path, PathBuf};
 
-/// One configuration field: an environment variable with a default.
+/// A configuration environment variable that failed to parse.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("invalid value for {key}: {value:?} (expected a boolean)")]
@@ -18,15 +16,12 @@ pub enum ConfigError {
 /// Runtime configuration. Every field maps to an environment variable.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    // --- Instance -------------------------------------------------------------
     /// Instance name shown in the reader site's `<title>` and hub menu bar.
     pub site_title: String,
 
-    // --- Timezone -------------------------------------------------------------
     /// Timezone for log formatting (stored timestamps are always ISO-8601 UTC).
     pub tz: String,
 
-    // --- LLM services -----------------------------------------------------------
     pub openai_base_url: String,
     pub openai_api_key: String,
     pub openai_model: String,
@@ -39,11 +34,9 @@ pub struct Settings {
     /// `None` => auto: enabled when a base URL is configured.
     pub enable_meta_repair: Option<bool>,
 
-    // --- Storage ------------------------------------------------------------------
     pub data_dir: PathBuf,
     pub static_dir: PathBuf,
 
-    // --- HTTP services ------------------------------------------------------------
     /// `0.0.0.0` is required so Docker Compose can route traffic into the
     /// container; the port is only exposed on the internal compose network.
     #[allow(rustdoc::invalid_html_tags)]
@@ -57,9 +50,8 @@ pub struct Settings {
     /// Base URL of the reader's static site, as reachable from the operator's
     /// browser (builds the absolute 303 redirect target).
     pub reader_url: String,
-    /// Base URL of the markitdown converter sidecar (`converter/`), as
-    /// reachable from this process. Compose hardcodes the service-to-service
-    /// URL; the default is the local-development address from `.env.example`.
+    /// Base URL of the markitdown converter sidecar, as reachable from this
+    /// process.
     pub converter_url: String,
 }
 
@@ -93,8 +85,8 @@ impl Settings {
 /// Load `.env` from the current directory (if present) without overriding
 /// existing environment variables, then build [`Settings`].
 pub fn load() -> Result<Settings, ConfigError> {
-    // A missing .env is fine (containers pass real environment variables);
-    // a malformed one is ignored, matching dotenv semantics.
+    // A missing or malformed .env is ignored (containers pass real
+    // environment variables).
     let _ = dotenvy::dotenv();
     Settings::from_env()
 }
@@ -127,7 +119,7 @@ impl Settings {
 }
 
 /// An environment string: the variable's value when set (even to ""), else
-/// the default — mirroring pydantic-settings semantics.
+/// the default.
 fn env_string(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
@@ -140,7 +132,7 @@ fn env_path(key: &str, default: &Path) -> PathBuf {
 }
 
 /// An optional boolean: unset or blank => `None` (auto); otherwise parsed
-/// with pydantic's truthy/falsy tokens.
+/// from truthy/falsy tokens.
 fn env_option_bool(key: &str) -> Result<Option<bool>, ConfigError> {
     let Ok(raw) = std::env::var(key) else {
         return Ok(None);
@@ -341,8 +333,7 @@ mod tests {
         clear_all();
     }
 
-    // The three ENABLE_* flags carry the same auto semantics, and
-    // backend/tests/test_config.py pins them per flag.
+    // The three ENABLE_* flags carry the same auto semantics.
 
     #[test]
     fn summarization_flag_env_semantics() {
@@ -359,7 +350,6 @@ mod tests {
         // Unset => auto.
         let s = Settings::from_env().unwrap();
         assert!(s.enable_summarization.is_none());
-        // Explicit values.
         with_env(&[("ENABLE_SUMMARIZATION", "false")], || {
             assert_eq!(
                 Settings::from_env().unwrap().enable_summarization,

@@ -1,9 +1,4 @@
-//! Time helpers (port of `backend/timeutil.py`). All stored timestamps are
-//! ISO-8601 UTC.
-//!
-//! Python's `get_tz` (a zoneinfo wrapper with a UTC fallback) is deliberately
-//! not ported: nothing in the backend uses it, and every timestamp this port
-//! produces is UTC. Its test therefore has no counterpart here.
+//! Time helpers. All stored timestamps are ISO-8601 UTC.
 
 use chrono::Utc;
 
@@ -13,12 +8,11 @@ pub fn utc_now_iso() -> String {
 }
 
 /// The timestamp `days` before now, in the same fixed-width format as
-/// [`utc_now_iso`]. Retention cutoffs are compared lexicographically against
-/// stored timestamps, which this format keeps sound.
+/// [`utc_now_iso`], so cutoffs compare lexicographically against stored
+/// timestamps.
 pub fn utc_cutoff_iso(days: u64) -> String {
     // Chrono does day arithmetic in i64 milliseconds; the cap keeps an
-    // absurd window from overflowing. A century is far past any retention
-    // policy anyone would write down.
+    // absurd window from overflowing.
     let days = i64::try_from(days).unwrap_or(36_500).min(36_500);
     (Utc::now() - chrono::TimeDelta::days(days))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -42,9 +36,7 @@ mod tests {
     fn a_cutoff_lies_the_requested_days_before_now() {
         let cutoff = utc_cutoff_iso(7);
         assert_eq!(cutoff.len(), 20, "{cutoff}");
-        // The fixed-width format makes lexicographic comparison a time
-        // comparison: anything before the cutoff sorts before it, anything
-        // after sorts after.
+        // Fixed-width format: lexicographic order is time order.
         let before = (Utc::now() - chrono::TimeDelta::days(8))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
@@ -53,7 +45,6 @@ mod tests {
             .to_string();
         assert!(before < cutoff, "{before} vs {cutoff}");
         assert!(after > cutoff, "{after} vs {cutoff}");
-        // A zero-day cutoff is now, still fixed-width.
         assert_eq!(utc_cutoff_iso(0).len(), 20);
     }
 }

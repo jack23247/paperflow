@@ -1,18 +1,9 @@
-//! Optional LLM cleanup of the Markdown extracted from paper PDFs (port of
-//! `backend/md_clean.py`).
-//!
-//! pdfmd extraction already produces good Markdown; what the PDF
-//! layout leaves behind is page furniture: repeated running headers and
-//! footers, standalone page-number lines, verbatim duplicated lines, and
-//! occasional structural damage.
-//!
-//! When an OpenAI-compatible endpoint is configured (the same ``OPENAI_*``
-//! settings as summarization), [`MarkdownCleaner`] sends the extracted body to
-//! the model with a conservative "remove furniture only" prompt. The reply is
-//! accepted only if it passes structural guardrails (the generation finished
-//! cleanly, the length is close to the original, the heading lines survived).
-//! Any failure or guard violation returns `None` so the raw Markdown publishes
-//! unchanged — cleanup can never lose or alter content.
+//! Optional LLM cleanup of the Markdown extracted from paper PDFs: the model
+//! removes page furniture (running headers/footers, page-number lines,
+//! duplicated lines) with a conservative prompt. The reply is accepted only
+//! if it passes structural guardrails (clean finish, length close to the
+//! original, heading lines survived); any failure or guard violation returns
+//! `None` so the raw Markdown publishes unchanged.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -80,8 +71,7 @@ impl MarkdownCleaner {
         }
     }
 
-    /// Test seam: build over an injected client (the Python constructor took
-    /// the HTTP client as an argument, which the tests replaced).
+    /// Test seam: build over an injected client.
     pub fn with_client(client: LlmClient) -> Self {
         Self { client }
     }
@@ -91,7 +81,6 @@ impl MarkdownCleaner {
     }
 
     /// Return the cleaned body, or `None` to publish the raw Markdown.
-    ///
     /// `None` covers both "cleanup is unavailable" (not configured or the
     /// body is too large) and "the reply failed the guardrails" (truncated,
     /// length drift, lost headings, transport/HTTP/JSON errors).
@@ -114,9 +103,9 @@ impl MarkdownCleaner {
             "model": self.client.model(),
             "max_tokens": MAX_COMPLETION_TOKENS,
             "temperature": 0,
-            // The endpoint serves a reasoning model. Without this the model
-            // spends its whole budget on hidden reasoning and returns an empty
-            // (truncated) reply; with it, it echoes the document directly.
+            // The endpoint serves a reasoning model: without this it spends
+            // its whole budget on hidden reasoning and returns an empty
+            // (truncated) reply.
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -172,16 +161,8 @@ impl MarkdownCleaner {
 pub const NOTICE_ID: &str = "model-changes";
 
 /// Content lines of a body, each with the 1-based number it carries in the
-/// document it came from: trailing whitespace normalized, blank lines dropped.
-///
-/// Numbered against the document rather than against this list, which drops
-/// blank lines, because the notice reports the number a line really had: a
-/// reader checking one against the page or the source needs that number, not an
-/// index into a filtered copy.
-///
-/// Blank lines carry no text, so counting them would let whitespace churn read
-/// as an adjustment; the cleanup pass also trims its reply, which would
-/// otherwise register as a change on every ingestion.
+/// document it came from (blank lines dropped, so whitespace churn is not an
+/// adjustment; the number is the line's real one, not an index into this list).
 fn numbered_content_lines(text: &str) -> Vec<(usize, &str)> {
     text.lines()
         .enumerate()
@@ -190,23 +171,13 @@ fn numbered_content_lines(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
-/// How close two changes must sit to fall into one hunk of the notice.
-///
-/// A change pulls its neighbours in, so edits that belong together read as one
-/// group rather than as a run of one-line hunks. The unchanged lines it measures
-/// across are never shown; they only decide where one hunk ends and the next
-/// begins, so a change a page away from another never shares its hunk.
+/// How many unchanged rows either side of a change join it to a neighbouring
+/// hunk. The context rows themselves are never shown.
 const DIFF_CONTEXT: usize = 2;
 
 /// One line of the notice, numbered against the document it came from.
-///
-/// A row rather than a pair of columns because the notice is a diff: a line the
-/// pass removed sits beside the line it put in its place, in the order the text
-/// had them, so a repair reads as one change and not as a deletion together
-/// with an invention.
 enum Row<'a> {
-    /// Text both bodies share. Never listed; it only marks unchanged ground so
-    /// the span of a hunk is measured across the rows the notice does not show.
+    /// Text both bodies share; never listed, only measures hunk spans.
     Context,
     /// A line the pass removed, numbered as it stood in the extracted text.
     Removed {
@@ -245,13 +216,8 @@ impl Row<'_> {
     }
 }
 
-/// Record a changed line, folding it into the row that first carried this text
-/// when there already is one.
-///
-/// A line that recurred is reported once with every number it went from rather
-/// than once per occurrence: a running header repeated down three hundred pages
-/// is one line of furniture, and saying it three hundred times would bury the
-/// changes that are not furniture. Nothing is dropped, only said once.
+/// Record a changed line, folding repeats into the row that first carried the
+/// text: a recurring line is reported once with every number it went from.
 fn record<'a>(
     rows: &mut Vec<Row<'a>>,
     first_of: &mut HashMap<(&'a str, bool), usize>,
@@ -269,21 +235,16 @@ fn record<'a>(
     }
 }
 
-/// The diff of two bodies, as rows carrying the numbers their lines held.
-///
-/// A real diff rather than a comparison of the two bodies as collections,
-/// because the notice has to say *where* a change happened. On its own a
-/// removed running header is indistinguishable from a removed paragraph; the
-/// lines around it are what tell a reader which it was.
+/// The diff of two bodies, as rows carrying the numbers their lines held —
+/// positional, so the notice can say *where* each change happened.
 fn diff_rows<'a>(original: &'a str, cleaned: &'a str) -> Vec<Row<'a>> {
     let before = numbered_content_lines(original);
     let after = numbered_content_lines(cleaned);
     let before_text: Vec<&str> = before.iter().map(|(_, line)| *line).collect();
     let after_text: Vec<&str> = after.iter().map(|(_, line)| *line).collect();
-    // The indices `similar` reports are into these filtered lists, so each one
-    // is mapped back to the number its line really carried. The text is read
-    // back out of those same lists rather than out of the diff, whose items
-    // borrow the slices it was handed and so cannot outlive this function.
+    // `similar`'s indices are into the filtered lists; map each back to the
+    // line's real number. Text is read from those lists, not from the diff,
+    // whose items borrow slices that cannot outlive the call.
     let diff = TextDiff::from_slices(&before_text, &after_text);
     let mut first_of: HashMap<(&str, bool), usize> = HashMap::new();
     let mut rows: Vec<Row<'a>> = Vec::new();
@@ -328,8 +289,7 @@ fn diff_rows<'a>(original: &'a str, cleaned: &'a str) -> Vec<Row<'a>> {
 }
 
 /// The spans each hunk covers: every change, extended [`DIFF_CONTEXT`] rows
-/// either side so nearby changes share a span. The unchanged rows in between
-/// are never shown; they only bound where one hunk ends.
+/// either side so nearby changes share a span.
 fn diff_spans(rows: &[Row]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -355,13 +315,8 @@ fn lines_word(count: usize) -> &'static str {
 }
 
 /// The disclosure published under "Full Text": what the model was instructed
-/// to do, and (when `with_link`) a link to the measured summary at the very
-/// end of the page.
-///
-/// A paper runs to thousands of lines, so this is the half a reader meets
-/// first; the counts and the listed lines sit at the finish, and [`NOTICE_ID`]
-/// is where they join. The link is left out when the summary is switched off,
-/// so the disclosure never points at something that is not there.
+/// to do, and (when `with_link`) a link to the summary at the end of the page
+/// ([`NOTICE_ID`]); no link when the summary is switched off.
 pub fn cleanup_disclaimer(with_link: bool) -> String {
     let link = if with_link {
         format!(" [See the summary of changes at the end.](#{NOTICE_ID})")
@@ -376,11 +331,9 @@ pub fn cleanup_disclaimer(with_link: bool) -> String {
     )
 }
 
-/// Escape text so it survives inside the notice's markup.
-///
-/// Every line here is verbatim extracted text, and the site generator renders
-/// with raw HTML enabled: an unescaped angle bracket would be read as a tag and
-/// the line would vanish from the page.
+/// Escape text so it survives inside the notice's markup: the site generator
+/// renders with raw HTML enabled, so an unescaped angle bracket would be read
+/// as a tag and the line would vanish from the page.
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -400,17 +353,11 @@ fn repeat_note(again: &[usize]) -> String {
     format!(" <span class=\"diff-repeat\">also lines {numbers}</span>")
 }
 
-/// One changed line of the diff.
-///
-/// The `-` and `+` markers are text, so an engine that never applies the
-/// stylesheet still shows which way round a line went. The line itself carries
-/// no ground, stroke or weight: direction is said by the marker and by the
-/// Removed and Added headings around it, and nothing else.
+/// One changed line of the diff. The `-`/`+` markers are plain text, so the
+/// direction survives without the stylesheet.
 fn render_row(row: &Row) -> String {
     match row {
-        // Unchanged lines are filtered out before rendering, so this arm is
-        // never reached; it is here only to keep the match exhaustive.
-        Row::Context => String::new(),
+        Row::Context => String::new(), // unreachable: filtered before rendering
         Row::Removed { old, text, again } => format!(
             "<div class=\"diff-line\"><span class=\"diff-no\">{old}</span> - {}{}</div>",
             escape_html(text),
@@ -424,15 +371,9 @@ fn render_row(row: &Row) -> String {
     }
 }
 
-/// The notice: the counts, then the diff itself.
-///
-/// HTML rather than Markdown, because a fenced block would need a fence longer
-/// than any line it lists and a table would split the two sides into columns.
-/// Each hunk is headed by number, then split by direction: the removed lines
-/// under a "Removed" heading, the added under "Added", each group kept in the
-/// order the text had it. Unchanged lines are not shown; they only decided
-/// where one hunk ends. The block carries no blank lines of its own, which is
-/// what lets the renderer pass it through as one piece of HTML.
+/// The notice: the counts, then the diff itself, as raw HTML (the block
+/// carries no blank lines, so the renderer passes it through as one piece).
+/// Each hunk splits its lines into Removed and Added groups, in document order.
 fn render_diff(spans: &[Range<usize>], rows: &[Row]) -> String {
     let mut out: Vec<String> = vec!["<div class=\"diff\">".to_string()];
     for (number, span) in spans.iter().enumerate() {
@@ -462,19 +403,10 @@ fn render_diff(spans: &[Range<usize>], rows: &[Row]) -> String {
 }
 
 /// The measured summary published at the very end of the page, or `None` when
-/// the cleanup pass adjusted nothing.
-///
-/// The counts and the diff are both measured by comparing the two bodies rather
-/// than asked of the model. The cleanup prompt requires the reply to be *only*
-/// the cleaned Markdown, so the model cannot also report what it did, and a
-/// comparison cannot be talked into understating.
-///
-/// The heading is raw HTML because the anchor has to reach the page: comrak
-/// does not derive ids from headings, and the site generator renders with raw
-/// HTML enabled. The notice's own wording is ASCII on purpose, since generated
-/// Markdown goes through [`paperflow_core::text::strip_unicode`], which folds
-/// typographic punctuation. The diff carries the paper's own text and is folded
-/// by that same pass, exactly as the body above it is.
+/// the cleanup pass adjusted nothing. Counts and diff are measured by
+/// comparing the two bodies, not asked of the model. The heading is raw HTML
+/// (comrak derives no ids from headings) and the wording is ASCII, since
+/// generated Markdown goes through [`paperflow_core::text::strip_unicode`].
 pub fn cleanup_summary(original: &str, cleaned: &str) -> Option<String> {
     let rows = diff_rows(original, cleaned);
     let (removed, added) = rows.iter().fold((0, 0), |total, row| {
@@ -643,9 +575,6 @@ mod tests {
 
     #[test]
     fn the_hunk_carries_no_range_heading() {
-        // The old heading ("extracted 7-45 -> cleaned 7-31") was dropped:
-        // readers could not tell what it meant, and every line carries its
-        // own number anyway.
         let summary = cleanup_summary("a\nb\nfurniture\n", "a\nb\n").expect("a summary");
         assert!(!summary.contains("diff-hunk-head"), "{summary}");
         assert!(!summary.contains("extracted"), "{summary}");
@@ -731,8 +660,7 @@ mod tests {
             .join("\n");
         let summary = cleanup_summary(&original, "").expect("a summary");
         assert!(summary.contains("- 40 lines removed"), "{summary}");
-        // The last line is the one an earlier cap would have cut off, and the
-        // notice no longer owes the reader a count of what it left out.
+        // Every changed line is listed; nothing is capped.
         assert!(summary.contains("furniture 39"), "{summary}");
         assert!(!summary.contains("are not listed"), "{summary}");
     }

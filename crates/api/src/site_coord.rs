@@ -1,35 +1,22 @@
-//! Book source-tree coordinator (port of `backend/site_coord.py`).
-//!
-//! All mutations of the book tree go through [`BookCoordinator`], which
-//! guarantees (under the caller-held processing lock):
-//!
-//! * work happens in a scratch directory `<data>/work/<id>/static`;
-//! * the live tree is only touched at commit time;
-//! * a commit publishes a *generation* — the complete `src/` and `book/`
-//!   trees — staged under `static/.publish.new` on the destination
-//!   filesystem, then swapped in with directory renames while the previous
-//!   generation waits in `static/.publish.old`. The live tree is never
-//!   emptied in place, and the only step that may cross filesystems copies
-//!   into a directory nothing is served from;
-//! * a failed build, a failed commit or a crash never corrupts the live
-//!   tree: a failed commit compensates its own half-done swap, and a crash
-//!   between the renames is completed (or discarded) deterministically by
-//!   [`BookCoordinator::new`] at startup, so the reader is never served a
-//!   half-written `book/` directory nor left without one;
-//! * a failed compensation or a failed recovery never discards the retained
-//!   previous generation: the marker and the retained copies survive,
-//!   publication is blocked until the backend restarts and the recovery
-//!   succeeds, and a startup whose recovery fails blocks publication for
-//!   the same reason — losing the retained copy is always worse than a
-//!   paused pipeline;
-//! * when the caller's journal records a rollback intent (`rolling_back`),
-//!   a retained marker no longer means "finish the swap": the previous
-//!   generation is authoritative, so startup recovery retracts the files to
-//!   it instead — a retracted publication can never become the live one
-//!   (see [`paperflow_core::db::JOURNAL_PHASE_ROLLING_BACK`]);
-//! * builds run the in-process zero-JS site generator
-//!   ([`crate::sitegen::SiteGenerator`]), which emits every page with a
-//!   static `Hub` link back to `toc.html` — no subprocess, no JavaScript.
+//! Book source-tree coordinator. All mutations of the book tree go through
+//! [`BookCoordinator`], which guarantees (under the caller-held processing
+//! lock):
+//! * work happens in a scratch directory `<data>/work/<id>/static`; the live
+//!   tree is only touched at commit time;
+//! * a commit publishes a *generation* (the complete `src/` and `book/`
+//!   trees) staged under `static/.publish.new`, then swaps it in with
+//!   directory renames while the previous generation waits in
+//!   `static/.publish.old`;
+//! * a failed build, commit or crash never corrupts the live tree: a failed
+//!   commit compensates its own half-done swap, and a crash between the
+//!   renames is completed (or discarded) deterministically by
+//!   [`BookCoordinator::new`] at startup;
+//! * a failed compensation or recovery never discards the retained previous
+//!   generation: publication is blocked until a backend restart resolves the
+//!   state;
+//! * with a journaled rollback intent, a retained marker means "retract to
+//!   the previous generation", not "finish the swap" (see
+//!   [`paperflow_core::db::JOURNAL_PHASE_ROLLING_BACK`]).
 
 use std::fs;
 use std::io;
@@ -51,27 +38,19 @@ pub const DOCUMENTS_END: &str = "<!-- managed:documents:end -->";
 pub const WEB_START: &str = "<!-- managed:web:start -->";
 pub const WEB_END: &str = "<!-- managed:web:end -->";
 
-// --- Publication layout ---------------------------------------------------------------
-//
-// Hidden areas under the static directory that make commits crash-safe.
-// Nothing here is ever served: the reader's root is `book/`, and the
-// dot-prefixed names are excluded from staging copies.
-
 /// The staged copy of the generation about to be published.
 const PUBLISH_NEW: &str = ".publish.new";
 /// The previous generation, retained until the swap is confirmed.
 const PUBLISH_OLD: &str = ".publish.old";
 /// The marker proving `.publish.new` holds a complete generation and a swap
-/// may be half-done. Its presence is what makes startup recovery finish
-/// rather than discard an interrupted publication.
+/// may be half-done; its presence makes startup recovery finish rather than
+/// discard an interrupted publication.
 const PUBLISH_PENDING: &str = ".publish.pending";
-/// The legacy backup name kept by versions before this protocol; cleaned up
-/// on startup so upgraded volumes converge on the new layout.
+/// Legacy backup name from an older layout; cleaned up on startup.
 const LEGACY_OLD_BOOK: &str = ".book.old";
-/// Where an unattributable `.publish.old` (one that survived startup
-/// without a marker) is moved: a unique directory per backup, outside the
-/// `.publish.*` namespace the commit cleans up, so it outlives every later
-/// publication until an operator inspects and deletes it.
+/// Where an unattributable `.publish.old` (survived startup without a
+/// marker) is moved: unique per backup, outside the `.publish.*` namespace
+/// the commit cleans up, until an operator inspects and deletes it.
 const QUARANTINE: &str = ".quarantine";
 
 /// The trees that make up one generation, in swap order.
@@ -93,14 +72,9 @@ const STAGE_SKIP: [&str; 6] = [
 #[error("{0}")]
 pub struct BuildError(pub String);
 
-/// Test-only fault injection for the commit's failure paths.
-///
-/// The audit's rollback-intent scenario needs a commit to fail *after* its
-/// swap ran, and the compensation to fail while restoring — no filesystem
-/// sabotage reaches that: retiring a component moves any planted trap away
-/// with it. These flags stand in for those I/O failures deterministically
-/// (env vars would be process-global under parallel tests). Default-off:
-/// production never sets them, and the checks are inert no-ops otherwise.
+/// Test-only fault injection for the commit's failure paths: flags standing
+/// in deterministically for I/O failures that no filesystem sabotage can
+/// reach. Default-off; inert no-ops in production.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Faults {
     /// Fail the commit right after the swap ran, so the compensation below
@@ -181,39 +155,30 @@ fn replace_section(content: &str, start: &str, end: &str, body: &str, title: &st
 pub struct BookCoordinator {
     settings: Settings,
     work_root: PathBuf,
-    /// Set when a failed compensation or a failed startup recovery left
-    /// publication state that was not fully resolved. While set, every
-    /// [`BookCoordinator::commit`] is refused so no new mutation can build
-    /// on top of — or clean away — the retained copies; only a backend
+    /// Set when a failed compensation or recovery left unresolved
+    /// publication state. While set, every commit is refused; only a backend
     /// restart, which retries the recovery, clears it.
     publish_blocked: AtomicBool,
-    /// Whether startup recovery found a pending publication marker: an
-    /// interrupted swap was finished (or is being finished), so the live
-    /// tree holds the *new* generation. Without a marker no rename began and
-    /// the live tree is the *previous* generation. The database-side
-    /// reconciliation reads this to decide whether a journaled publication
-    /// is resolved or reverted.
+    /// Whether startup recovery found a pending publication marker: with a
+    /// marker the live tree holds the *new* generation, without one the
+    /// *previous*. The database-side reconciliation reads this to decide
+    /// whether a journaled publication is resolved or reverted.
     recovery_saw_marker: AtomicBool,
     /// Test-only fault injection; see [`Faults`]. Empty in production.
     faults: Mutex<Faults>,
 }
 
 impl BookCoordinator {
-    /// Prepare the coordinator; also wipes stale work dirs left over from a
-    /// previous process (spec: restart drops work) and resolves any
-    /// publication the previous process left half-done.
+    /// Prepare the coordinator: wipe stale work dirs from a previous
+    /// process and resolve any publication it left half-done.
     pub fn new(settings: &Settings) -> Result<Self, BuildError> {
         Self::new_with_journal(settings, None)
     }
 
     /// [`BookCoordinator::new`] with the publication journal's phase, read
-    /// from the database before this call.
-    ///
-    /// The phase decides what a retained marker means: without a rollback
-    /// intent the interrupted swap is *finished* (the live tree holds the
-    /// new generation); with [`JOURNAL_PHASE_ROLLING_BACK`] the operation is
-    /// being retracted and the *previous* generation is authoritative, so
-    /// the files are rolled back to it instead.
+    /// from the database before this call. The phase decides what a retained
+    /// marker means: *finish* the interrupted swap, or — with
+    /// [`JOURNAL_PHASE_ROLLING_BACK`] — retract to the previous generation.
     pub fn new_with_journal(
         settings: &Settings,
         journal_phase: Option<&str>,
@@ -254,28 +219,21 @@ impl BookCoordinator {
         &self.settings.static_dir
     }
 
-    /// Whether publication is blocked because a failed compensation or
-    /// recovery left unresolved state on disk. See
-    /// [`BookCoordinator::publish_blocked`].
+    /// Whether publication is blocked by unresolved state on disk.
     pub fn publication_blocked(&self) -> bool {
         self.publish_blocked.load(Ordering::SeqCst)
     }
 
-    /// Whether startup recovery found a pending publication marker — an
-    /// interrupted swap was finished, so the live tree holds the new
-    /// generation. See [`BookCoordinator::recovery_saw_marker`].
+    /// Whether startup recovery found a pending publication marker (the
+    /// live tree then holds the new generation).
     pub fn recovery_saw_marker(&self) -> bool {
         self.recovery_saw_marker.load(Ordering::SeqCst)
     }
 
-    // --- staging ----------------------------------------------------------------
-
-    /// Copy the live book tree into a fresh scratch work directory.
-    ///
-    /// The whole tree is copied (not just `src/`) so that everything the site
-    /// generator reads — e.g. `theme/style.css` and `theme/fonts/` — is
-    /// present in the staged copy. Build outputs (`book/`, `.book.old`) are
-    /// excluded; the generator regenerates them.
+    /// Copy the live book tree into a fresh scratch work directory. The
+    /// whole tree is copied (not just `src/`) so the site generator finds
+    /// everything it reads (e.g. `theme/`); build outputs are excluded and
+    /// regenerated.
     pub fn stage(&self) -> Result<PathBuf, BuildError> {
         let work = self
             .work_root
@@ -294,8 +252,7 @@ impl BookCoordinator {
             Ok(())
         })();
         if let Err(exc) = result {
-            // An unreadable/unremovable file in the live tree must surface as
-            // a clean BuildError (API 500 with detail), not a raw 500.
+            // Surface staging failures as a clean BuildError, not a raw 500.
             let _ = fs::remove_dir_all(&work);
             return Err(BuildError::msg(format!(
                 "staging the book tree failed: {exc}"
@@ -322,12 +279,9 @@ impl BookCoordinator {
         }
     }
 
-    // --- build & commit -------------------------------------------------------------
-
-    /// Run the in-process site generator on the staged tree; returns a log line.
-    ///
-    /// ``ai`` is the panel rendered into ``manage.html``; ``None`` renders no AI
-    /// section, which is what a build with no configured model produces.
+    /// Run the in-process site generator on the staged tree; returns a log
+    /// line. ``ai`` is the panel rendered into ``manage.html``; ``None``
+    /// renders no AI section.
     pub fn build(&self, work: &Path, ai: Option<&AiPanel>) -> Result<String, BuildError> {
         let staged = work.join("static");
         let generator = match ai {
@@ -345,39 +299,24 @@ impl BookCoordinator {
     }
 
     /// Publish a staged generation: stage it on the destination filesystem,
-    /// then swap it in with directory renames.
-    ///
-    /// The live tree is never modified in place. The complete generation
-    /// (`src/` + `book/`) first lands in `.publish.new/` — the only step
-    /// that may cross filesystems, into a directory nothing is served from —
-    /// then a marker proves the copy is complete, then each component is
-    /// swapped with two renames while the previous generation waits in
-    /// `.publish.old/`. A crash at any point leaves either the old
-    /// generation, the new one, or a state [`BookCoordinator::new`]
-    /// completes deterministically at startup; a failure inside this
-    /// function compensates its own half-done swap so the live tree matches
-    /// the database the caller is about to roll back.
-    ///
-    /// If the compensation itself cannot restore a component, nothing that
-    /// startup recovery might still need is removed: the marker and the
-    /// retained copies stay on disk, the failure is reported, and every
-    /// later [`BookCoordinator::commit`] is refused until a backend restart
+    /// then swap it in with directory renames. The live tree is never
+    /// modified in place; a crash at any point leaves either generation or a
+    /// state [`BookCoordinator::new`] completes deterministically at startup,
+    /// and a failure here compensates its own half-done swap so the live tree
+    /// matches the database the caller is about to roll back. If the
+    /// compensation cannot restore a component, the marker and retained
+    /// copies stay on disk and every later commit is refused until a restart
     /// resolves the state.
     pub fn commit(&self, work: &Path) -> Result<(), BuildError> {
         self.commit_resolving(work, || Ok(()))
     }
 
-    /// [`commit`] with a confirmation hook.
-    ///
-    /// `confirm` runs after the swapped-in generation is verified and
-    /// *before* the retained copies and the marker are removed. The caller's
-    /// publication journal is resolved here, inside the critical section:
-    /// a crash can then never leave the state "journal pending, marker
-    /// absent, files new", which would be indistinguishable from a crash
-    /// before any rename and would make startup reconciliation revert a
-    /// publication that actually completed. A failing `confirm` is treated
-    /// as a commit failure: the half-confirmed swap is compensated like any
-    /// other.
+    /// [`BookCoordinator::commit`] with a confirmation hook. `confirm` runs
+    /// after the swapped-in generation is verified and *before* the retained copies and
+    /// marker are removed — the caller's publication journal is resolved
+    /// here, inside the critical section, so a crash can never leave the
+    /// state "journal pending, marker absent, files new". A failing
+    /// `confirm` is treated as a commit failure.
     pub fn commit_resolving(
         &self,
         work: &Path,
@@ -403,16 +342,12 @@ impl BookCoordinator {
         let pending = static_dir.join(PUBLISH_PENDING);
 
         // The components this commit retired out of the live tree. Only
-        // these may be restored by the compensation: an undeletable
-        // `.publish.old` leftover must never be adopted as a generation.
+        // these may be restored by the compensation.
         let mut retired: Vec<&str> = Vec::new();
 
         let result = (|| -> io::Result<()> {
-            // Recovery owns leftover publication state at startup, but a
-            // commit must never build on top of it. Reaching here unblocked
-            // means startup recovery verified the live tree, so anything
-            // left of the publication machinery is debris from a best-effort
-            // cleanup or outside interference — safe to clear.
+            // Reaching here unblocked means startup recovery verified the
+            // live tree, so leftover publication machinery is debris.
             remove_any(&publish_new);
             remove_any(&publish_old);
             remove_any(&pending);
@@ -430,11 +365,9 @@ impl BookCoordinator {
             )?;
 
             // 3. Swap each component: live out to `.publish.old`, the new
-            //    copy in. The old generation stays on disk until step 4
-            //    confirms the publication. A non-empty `.publish.old/<part>`
-            //    at this point can only be debris of an older generation
-            //    (this swap has retired nothing yet), so it is cleared
-            //    rather than blocking the rename.
+            //    copy in. A non-empty `.publish.old/<part>` here is debris of
+            //    an older generation, so it is cleared rather than blocking
+            //    the rename.
             for part in GENERATION_PARTS {
                 let live = static_dir.join(part);
                 if live.exists() {
@@ -446,9 +379,7 @@ impl BookCoordinator {
                 fs::rename(publish_new.join(part), &live)?;
             }
 
-            // Test seam (see [`Faults`]): a failure injected after the swap
-            // ran, so the compensation has a half-done swap to undo — the
-            // shape a real I/O failure at verify or confirm time leaves.
+            // Test seam (see [`Faults`]).
             if self.faults().fail_commit_after_swap {
                 return Err(io::Error::other(
                     "fault injection: the commit was refused after the swap",
@@ -456,8 +387,7 @@ impl BookCoordinator {
             }
 
             // 4. Verify the swapped-in generation is actually in place
-            //    before the backup goes: removing `.publish.old` while a
-            //    component is missing would destroy the only copy of it.
+            //    before the backup goes.
             for part in GENERATION_PARTS {
                 if !static_dir.join(part).exists() {
                     return Err(io::Error::new(
@@ -467,23 +397,20 @@ impl BookCoordinator {
                 }
             }
 
-            // 5. Confirm the publication with the caller (see
-            //    [`BookCoordinator::commit_resolving`]) while the marker
+            // 5. Confirm the publication with the caller while the marker
             //    still proves what is on disk.
             confirm().map_err(|exc| io::Error::other(exc.to_string()))?;
 
-            // 6. Publication confirmed: the previous generation may go. The
-            //    cleanup is best effort — leftovers are harmless and
-            //    recovered at startup.
+            // 6. Publication confirmed: the previous generation may go.
+            //    Cleanup is best effort; leftovers are recovered at startup.
             remove_any(&publish_old);
             remove_any(&publish_new);
             remove_any(&pending);
             Ok(())
         })();
         if let Err(exc) = result {
-            // Compensate a half-done swap: put every component this commit
-            // retired back in place, and clear the publication machinery.
-            // The live tree then matches the database the caller rolls back.
+            // Compensate a half-done swap: restore every retired component,
+            // then clear the publication machinery.
             let faults = self.faults();
             let mut unrestored: Vec<&str> = Vec::new();
             for &part in &retired {
@@ -491,8 +418,7 @@ impl BookCoordinator {
                 if old_part.exists() {
                     remove_any(&static_dir.join(part));
                     let restore = if faults.fail_restore_rename {
-                        // Test seam (see [`Faults`]): stand in for a rename
-                        // that failed — the retained copy cannot be put back.
+                        // Test seam (see [`Faults`]).
                         Some(io::Error::other(
                             "fault injection: the restore rename was refused",
                         ))
@@ -507,16 +433,12 @@ impl BookCoordinator {
                         unrestored.push(part);
                     }
                 } else {
-                    // Retired, yet the retained copy is gone: the component
-                    // cannot be restored. Block so the state gets attention.
+                    // Retired, yet the retained copy is gone: block.
                     unrestored.push(part);
                 }
             }
-            // The staged copy of this generation is superseded either way:
-            // the database rolls back to the old generation, so a leftover
-            // new copy must not be recoverable as "complete". A removal that
-            // fails is reported, not swallowed: the survivor is debris the
-            // next recovery has to account for (audit F18).
+            // The staged copy is superseded either way; a removal that
+            // fails is reported, not swallowed.
             for part in GENERATION_PARTS {
                 if let Err(exc) = try_remove(&publish_new.join(part)) {
                     tracing::warn!(
@@ -530,9 +452,8 @@ impl BookCoordinator {
                 remove_any(&publish_new);
                 remove_any(&pending);
             } else {
-                // The retained copies and the marker are the only way a
-                // component can come back: keep them, and block every
-                // later commit until a restart resolves the state.
+                // Keep the retained copies and the marker (the only way a
+                // component can come back) and block later commits.
                 self.publish_blocked.store(true, Ordering::SeqCst);
                 return Err(BuildError::msg(format!(
                     "committing the book tree failed: {exc} (rollback could not restore \
@@ -541,8 +462,7 @@ impl BookCoordinator {
                     unrestored.join(", ")
                 )));
             }
-            // A commit failure must surface as a BuildError (the caller rolls
-            // the DB change back), not as a raw 500.
+            // A commit failure must surface as a BuildError, not a raw 500.
             return Err(BuildError::msg(format!(
                 "committing the book tree failed: {exc}"
             )));
@@ -551,19 +471,12 @@ impl BookCoordinator {
         Ok(())
     }
 
-    /// Move an unattributable `.publish.old` into the quarantine area.
-    ///
-    /// The target is unique per backup (`publish-old-<utc stamp>` with a
-    /// counter on collision) and lives outside the `.publish.*` namespace
-    /// every commit clears, so the quarantined generation survives as many
-    /// later publications as it likes until an operator inspects it. The
-    /// move is a rename within the static directory, so it stays on the
-    /// destination filesystem.
+    /// Move an unattributable `.publish.old` into [`QUARANTINE`], under a
+    /// unique name (`publish-old-<utc stamp>`, counter on collision).
     fn quarantine_unmarked_backup(&self) -> io::Result<PathBuf> {
         let static_dir = self.static_dir();
         let quarantine_root = static_dir.join(QUARANTINE);
-        // Colons would be legal but hostile in a shell; the stamp keeps
-        // the ISO-8601 shape otherwise.
+        // Colons are hostile in a shell; otherwise keep the ISO-8601 shape.
         let stamp = paperflow_core::timeutil::utc_now_iso().replace(':', "-");
         let mut suffix = 0;
         let target = loop {
@@ -584,29 +497,15 @@ impl BookCoordinator {
     }
 
     /// Complete or discard a publication the previous process left
-    /// half-done.
-    ///
-    /// The marker proves `.publish.new` holds a complete generation, so an
-    /// interrupted swap is *finished*: each component whose new copy is
-    /// still staged is swapped into place, and a component that went missing
-    /// entirely is restored from the retained previous generation rather
-    /// than left absent. A marker-less `.publish.new` is a partial copy
-    /// whose swap never began and is discarded; the live tree is untouched
-    /// either way. A `.book.old` from a version before this protocol is
-    /// cleaned up so upgraded volumes converge on the new layout.
-    ///
-    /// A recovery that cannot complete — a failed rename, or a component
-    /// still missing afterwards — removes nothing else: the marker and all
-    /// retained copies survive for the next restart to resolve, and
-    /// publication is blocked until then. A `.publish.old` without a marker
-    /// has no provenance and is quarantined (with a warning) rather than
-    /// silently discarded or left where a later commit would clean it away.
-    ///
+    /// half-done. A marker means `.publish.new` holds a complete generation:
+    /// the interrupted swap is *finished*, restoring any missing component
+    /// from the retained previous generation. A marker-less `.publish.new`
+    /// is a partial copy and is discarded. A recovery that cannot complete
+    /// removes nothing else and blocks publication until the next restart.
     /// `rolling_back` is the journal's rollback intent (see
     /// [`BookCoordinator::new_with_journal`]): with it, a retained marker
     /// retracts the files to the previous generation instead of finishing
-    /// the swap — a publication whose database changes are being rolled
-    /// back can never become the live one.
+    /// the swap.
     fn recover_publication(&self, rolling_back: bool) {
         let static_dir = self.static_dir();
         let publish_new = static_dir.join(PUBLISH_NEW);
@@ -614,30 +513,24 @@ impl BookCoordinator {
         let pending = static_dir.join(PUBLISH_PENDING);
 
         // Recorded before anything is removed: the database-side
-        // reconciliation decides between resolving and reverting a journaled
-        // publication from this evidence.
+        // reconciliation reads this evidence.
         self.recovery_saw_marker
             .store(pending.exists(), Ordering::SeqCst);
 
         remove_any(&static_dir.join(LEGACY_OLD_BOOK));
 
         if !pending.exists() {
-            // No marker means no rename of a live component began, so the
-            // live tree is whole and nothing here is needed to repair it.
+            // No marker means no rename began, so the live tree is whole.
             if publish_new.exists() {
-                // An incomplete copy: discard it. If the directory cannot
-                // even be removed, the next commit's startup cleanup retries
-                // and no retained copy is at stake.
+                // An incomplete copy: discard it.
                 if let Err(exc) = fs::remove_dir_all(&publish_new) {
                     tracing::warn!("could not discard the incomplete publication: {exc}");
                 }
             }
             if publish_old.exists() {
-                // An unattributable backup: no rename can be credited to
-                // it, so it is not generation state — but it may hold the
-                // only copy of something an operator needs. Quarantine it
-                // somewhere the commit's `.publish.*` cleanup never
-                // reaches, so it outlives every later publication.
+                // An unattributable backup: it may hold the only copy of
+                // something an operator needs, so quarantine it somewhere
+                // the commit's cleanup never reaches.
                 match self.quarantine_unmarked_backup() {
                     Ok(target) => tracing::warn!(
                         ".publish.old was retained although no publication \
@@ -646,8 +539,7 @@ impl BookCoordinator {
                         target.display()
                     ),
                     Err(exc) => {
-                        // It stays in place, and the block keeps commits
-                        // from deleting it as debris.
+                        // The block keeps commits from deleting it.
                         return self.block_publication(&format!(
                             "publication recovery could not quarantine the \
                              unmarked {PUBLISH_OLD}: {exc}"
@@ -659,21 +551,13 @@ impl BookCoordinator {
         }
 
         if rolling_back {
-            // The journal records that the operation is rolling its database
-            // changes back, so the *previous* generation is authoritative.
-            // The marker here means the swap began — or even finished —
-            // before the failure that triggered the rollback: retract it.
-            // Put every retained component back in place and discard the
-            // rejected generation's staged copy; never finish a swap whose
-            // publication is being taken back.
-            //
-            // Validate first, act second: a partial retraction is exactly
-            // the torn state this path exists to prevent, so any component
-            // that cannot be restored blocks before a single rename runs.
+            // Rollback intent: the *previous* generation is authoritative,
+            // so retract the swap instead of finishing it. Validate first,
+            // act second: a partial retraction is the torn state this path
+            // exists to prevent.
             for part in GENERATION_PARTS {
                 let restorable = publish_old.join(part).exists() || static_dir.join(part).exists();
                 if !restorable {
-                    // Neither retired nor live: nothing can restore it.
                     return self.block_publication(&format!(
                         "publication recovery found {part} missing with no retained \
                          copy to restore it for the retracted publication"
@@ -684,10 +568,8 @@ impl BookCoordinator {
                 let live = static_dir.join(part);
                 let old_part = publish_old.join(part);
                 if old_part.exists() {
-                    // Retired: whatever is live now (the new copy, or
-                    // nothing) gives way to the retained previous
-                    // generation. A removal that fails surfaces as the
-                    // rename failing on a non-empty directory.
+                    // Retired: the retained previous generation replaces
+                    // whatever is live now.
                     if live.exists() {
                         remove_any(&live);
                     }
@@ -698,34 +580,26 @@ impl BookCoordinator {
                         ));
                     }
                 }
-                // Never retired and still in place: already the previous
-                // generation.
             }
-            // Every component is verified in place by the loops above, so
-            // the rejected generation may go. If a removal fails, the
-            // marker-less leftover is discarded by the next startup (the
-            // live tree is already correct either way).
+            // Components are verified in place above, so the rejected
+            // generation may go.
             remove_any(&publish_old);
             remove_any(&publish_new);
             remove_any(&pending);
             return;
         }
 
-        // The marker is present: a complete generation with a swap that may
-        // be half-done. Finish it — but stop at the first failure and keep
-        // every copy, so a failed restore can never destroy the retained
-        // generation.
+        // The marker is present: finish the possibly half-done swap, but
+        // stop at the first failure and keep every copy.
         for part in GENERATION_PARTS {
             let live = static_dir.join(part);
             let new_part = publish_new.join(part);
             let old_part = publish_old.join(part);
             if new_part.exists() {
                 if live.exists() {
-                    // A non-empty `.publish.old/<part>` here can only be
-                    // debris of an older generation: this swap has not
-                    // retired the component yet (its live copy is still in
-                    // place and its new copy still staged). Clearing it keeps
-                    // the rename from failing on ENOTEMPTY.
+                    // A non-empty `.publish.old/<part>` here is debris of an
+                    // older generation; clearing it keeps the rename from
+                    // failing on ENOTEMPTY.
                     remove_any(&old_part);
                     if let Err(exc) =
                         fs::create_dir_all(&publish_old).and_then(|_| fs::rename(&live, &old_part))
@@ -741,9 +615,8 @@ impl BookCoordinator {
                     ));
                 }
             } else if !live.exists() && old_part.exists() {
-                // Defensive: the component went missing mid-swap with no new
-                // copy staged. Serve the retained previous generation rather
-                // than nothing.
+                // Missing mid-swap with no new copy staged: serve the
+                // retained previous generation rather than nothing.
                 if let Err(exc) = fs::rename(&old_part, &live) {
                     return self.block_publication(&format!(
                         "publication recovery could not restore {part}: {exc}"
@@ -751,8 +624,7 @@ impl BookCoordinator {
                 }
             }
         }
-        // Verify before removing the backup: the swap is only confirmed
-        // once every component is actually in place.
+        // Verify before removing the backup.
         for part in GENERATION_PARTS {
             if !static_dir.join(part).exists() {
                 return self.block_publication(&format!(
@@ -776,17 +648,12 @@ impl BookCoordinator {
     }
 }
 
-/// Remove a path whether it is a directory, a file or absent. The
-/// publication machinery tolerates sabotage (a file where a directory
-/// belongs) by removing whatever is there instead of failing on a type
-/// mismatch.
+/// Remove a path whether it is a directory, a file or absent.
 fn remove_any(path: &Path) {
     let _ = try_remove(path);
 }
 
-/// [`remove_any`] with the failure surfaced, for the places that must
-/// report a component they could not remove (audit F18) instead of
-/// swallowing it.
+/// [`remove_any`] with the failure surfaced.
 fn try_remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
@@ -796,8 +663,8 @@ fn try_remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Recursive directory copy (like `shutil.copytree(dirs_exist_ok=True)`),
-/// optionally skipping top-level names (files and directories alike).
+/// Recursive directory copy, optionally skipping top-level names (files and
+/// directories alike).
 fn copy_tree_filtered(src: &Path, dst: &Path, skip_top: &[&str]) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {

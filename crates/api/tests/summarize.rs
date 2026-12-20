@@ -1,10 +1,5 @@
-//! Tests for the optional LLM summarizer (no network, injected fake
-//! transport).
-//!
-//! Port of `backend/tests/test_summarize.py`. The Python `_FakeClient` is
-//! replaced by the `ChatTransport` seam the Rust `LlmClient` exposes. The
-//! close-ownership tests have no Rust counterpart: the blocking client holds
-//! no closable resource.
+//! Tests for the optional LLM summarizer (no network: the `ChatTransport`
+//! seam of `LlmClient` carries a fake).
 
 mod common;
 
@@ -21,8 +16,7 @@ fn summarizer(transport: &Arc<FakeLlmTransport>, settings: &Settings) -> Summari
     Summarizer::with_client(LlmClient::with_transport(settings, transport))
 }
 
-/// The user-role message content of a recorded call (Python's
-/// `_user_message`).
+/// The user-role message content of a recorded call.
 fn user_message(call: &RecordedCall) -> String {
     let messages = call.payload["messages"].as_array().unwrap();
     messages
@@ -34,13 +28,10 @@ fn user_message(call: &RecordedCall) -> String {
         .to_string()
 }
 
-// --- TestEndpointNormalization -----------------------------------------------------------
-
 #[test]
 fn bare_host_gets_v1_root() {
-    // The Python suite asserted `summarizer._endpoint()` directly; the fake
-    // transport records the URL the summarizer actually posts to, which is
-    // the same value the endpoint feeds into.
+    // Asserted through the fake transport, which records the URL the
+    // summarizer actually posts to.
     for (base_url, expected) in [
         ("http://llm.local", "http://llm.local/v1/chat/completions"),
         ("http://llm.local/", "http://llm.local/v1/chat/completions"),
@@ -64,8 +55,6 @@ fn bare_host_gets_v1_root() {
         assert_eq!(transport.calls()[0].url, expected, "base_url={base_url}");
     }
 }
-
-// --- TestSummarize --------------------------------------------------------------------------------
 
 #[test]
 fn unconfigured_returns_none_without_calling() {
@@ -119,8 +108,6 @@ fn no_api_key_omits_authorization_header() {
     assert!(!transport.calls()[0].headers.contains_key("Authorization"));
 }
 
-// --- TestFailures -----------------------------------------------------------------------------------
-
 #[test]
 fn transport_exception_returns_none() {
     let transport = FakeLlmTransport::new(vec![Err("connection refused".to_string())]);
@@ -171,14 +158,8 @@ fn empty_reply_returns_none() {
     }
 }
 
-// --- TestCloseOwnership / factory ---------------------------------------------------------------
-
 #[test]
 fn make_summarizer_uses_settings() {
-    // Python's `make_summarizer(settings)` factory; the Rust constructor plays
-    // that role. (The close-ownership tests assert the injected client is not
-    // closed and the owned httpx client is — the blocking Rust client has no
-    // close step, so there is nothing to assert.)
     let settings = llm_settings("http://llm.local/v1", "sekret");
     assert!(Summarizer::new(&settings).is_configured());
 }

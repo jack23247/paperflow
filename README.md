@@ -215,8 +215,8 @@ responses.
 Document, article and programmatic paper ingestions finish inside the one
 request that started them, so the proxy's timeouts are set to 900 s rather
 than nginx's 60 s default: the backend's own slowest step is capped at 900 s,
-and a proxy that gave up first turned a slow but successful upload into a 504
-while the paper was published anyway. A gateway failure that still happens (a
+and a proxy that gave up first would turn a slow but successful upload into a
+504 while the paper was published anyway. A gateway failure that still happens (a
 backend restart, or something slower than 900 s) answers with the themed
 `50x.html` the backend generates into the book, which says the item may well
 have been published regardless.
@@ -343,9 +343,8 @@ once repetition is folded.
 A line's direction is carried by the `-` and `+` markers in the markup as text,
 so an engine that never applies the stylesheet still shows which way round a
 line went, and by the Removed and Added headings around each group. There is no
-ground, stroke or weight on the line itself: the shading and the strike and
-underline were removed so the notice reads as plain text rather than as a
-shaded diff. Line text is escaped on the way in, because the renderer runs with
+ground, stroke or weight on the line itself: the notice reads as plain text
+rather than as a shaded diff. Line text is escaped on the way in, because the renderer runs with
 raw HTML enabled and an unescaped angle bracket would be read as a tag and the
 line would vanish from the page.
 

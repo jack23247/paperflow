@@ -1,9 +1,6 @@
-//! End-to-end HTTP contract tests for the API (tower oneshot, no network).
-//!
-//! Port of `backend/tests/test_api.py`: web-article fetching is injected via
-//! the `web_fetcher` hook; site builds run the in-process generator against
-//! the conftest workdir tree. Every status code, detail string and JSON shape
-//! assertion mirrors the Python suite.
+//! End-to-end HTTP contract tests for the API (tower oneshot, no network):
+//! web-article fetching is injected via the `web_fetcher` hook, and site
+//! builds run the in-process generator against the conftest workdir tree.
 
 mod common;
 
@@ -21,9 +18,7 @@ use paperflow_api::orchestrator::WebFetcher;
 use paperflow_core::models::FetchedArticle;
 use serde_json::{json, Value};
 
-// --- Harness ---------------------------------------------------------------------
-
-/// The stub fetcher the Python tests inject: always succeeds with "My Article".
+/// A stub fetcher that always succeeds with "My Article".
 struct ArticleFetcher;
 
 impl WebFetcher for ArticleFetcher {
@@ -49,8 +44,7 @@ impl WebFetcher for FailingFetcher {
     }
 }
 
-/// Build the app around a fresh workdir and run the lifespan startup hook
-/// (the Python `with TestClient(app)` context does the same).
+/// Build the app around a fresh workdir and run the lifespan startup hook.
 fn setup(fetcher: Option<Arc<dyn WebFetcher>>) -> (tempfile::TempDir, Api) {
     setup_with(fetcher, None)
 }
@@ -71,12 +65,9 @@ fn setup_with(
 }
 
 /// Run the uploads a browser form queued.
-///
 /// Production hands them to a background worker; a contract test builds the
 /// app without one, and a paper is only recorded as stored once its job has
-/// actually run. Draining here leaves the library in the state it was in when
-/// the upload still ran inside the request, which is what these assertions are
-/// about — the queueing itself is covered separately.
+/// actually run. The queueing itself is covered separately.
 fn drain(api: &Api) -> usize {
     // The retention window matches the configuration default; these tests
     // are about the queue, not about job history.
@@ -228,8 +219,6 @@ fn article(url: &str, title: &str) -> FetchedArticle {
     }
 }
 
-// --- Papers ----------------------------------------------------------------------
-
 #[tokio::test]
 async fn upload_publishes_and_lists() {
     let (_temp, api) = setup(None);
@@ -307,9 +296,8 @@ async fn duplicate_doi_409_with_existing() {
 
 #[tokio::test]
 async fn duplicate_bytes_409_without_a_doi() {
-    // The regression this fixes: a paper whose metadata carries no DOI used to
-    // be ingested twice (the slug just gained a `-2` suffix), so re-uploading
-    // an already-uploaded paper from the management page looked like a success.
+    // Byte-identity dedup must catch a paper whose metadata carries no DOI:
+    // a re-upload of the same bytes is a 409, not a second ingestion.
     let (_temp, api) = setup(None);
     let lines = ["No DOI Here", "A. Singh", "2017", "Some body text."];
     let pdf = build_pdf(&lines, None, None);
@@ -348,8 +336,9 @@ async fn duplicate_bytes_409_is_html_for_a_browser_form() {
     let (status, _headers, _body) = send(&api.router, request).await;
     // The success path is unchanged: a browser form post still redirects.
     assert_eq!(status, StatusCode::SEE_OTHER);
-    // ...but it now queues rather than publishing inline, and the digest that
-    // makes the second upload a duplicate is only recorded once the job runs.
+    // ...but the work is queued rather than published inline, and the digest
+    // that makes the second upload a duplicate is only recorded once the job
+    // runs.
     drain(&api);
 
     let mut request = upload_request(&pdf, "again.pdf");
@@ -369,9 +358,8 @@ async fn duplicate_bytes_409_is_html_for_a_browser_form() {
 
 #[tokio::test]
 async fn a_browser_upload_answers_at_once_and_reports_on_a_job_page() {
-    // The reported problem: with the AI passes on, publishing takes minutes and
-    // the browser had nothing to show while it did. The form now answers
-    // straight away and points at a page that says what is happening.
+    // Publishing can take minutes with the AI passes on: the form answers
+    // straight away and points at a job page that says what is happening.
     let (_temp, api) = setup(None);
     let lines = ["Queued Paper", "A. Singh", "2017", "Some body text."];
     let pdf = build_pdf(&lines, None, None);
@@ -426,10 +414,8 @@ async fn a_browser_upload_answers_at_once_and_reports_on_a_job_page() {
 
 #[tokio::test]
 async fn a_browser_replacement_is_queued_like_an_upload() {
-    // The reported problem: replacing a stored paper ran the whole pipeline
-    // inside the request, so the browser waited minutes and then landed on
-    // Manage with no word about what had happened. A replacement is the same
-    // wait as an upload, so it takes the same path.
+    // A replacement is the same wait as an upload, so the browser takes the
+    // same queued path instead of waiting inside the request.
     let (_temp, api) = setup(None);
     let pdf = build_pdf(
         &["Replaced Paper", "A. Singh", "2017", "Some body text."],
@@ -505,8 +491,6 @@ async fn a_browser_replacement_is_queued_like_an_upload() {
     assert_eq!(api.db.list_papers().unwrap().len(), 1);
 }
 
-// --- Job history retention -------------------------------------------------------------------
-
 #[tokio::test]
 async fn job_history_is_pruned_and_a_pruned_jobs_page_answers_404() {
     // Terminal jobs are history: a status page is read once, shortly after
@@ -563,14 +547,11 @@ async fn job_history_is_pruned_and_a_pruned_jobs_page_answers_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-// --- Stale replacement confirmations --------------------------------------------------------
-
 #[tokio::test]
 async fn a_stale_queued_replacement_fails_and_the_newer_paper_survives() {
-    // The audit's scenario on the queued path: a confirmation left open while
-    // the original is deleted and its slug taken by a different paper. The
-    // queued replacement carries the bound identity, the worker refuses it,
-    // and the newer paper survives.
+    // A confirmation left open while the original is deleted and its slug
+    // taken by a different paper: the queued replacement carries the bound
+    // identity, the worker refuses it, and the newer paper survives.
     let (_temp, api) = setup(None);
     let first = build_pdf(
         &["Stale Target Paper", "first body text"],
@@ -1152,8 +1133,6 @@ async fn delete_204_then_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-// --- Web articles ------------------------------------------------------------------
-
 #[tokio::test]
 async fn publish_list_get_delete() {
     let (_temp, api) = setup(Some(Arc::new(ArticleFetcher)));
@@ -1336,8 +1315,6 @@ async fn unknown_web_slug_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-// --- Documents ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn document_upload_list_get_delete_roundtrip() {
     // Native formats never touch the converter (setup(None) builds the real
@@ -1440,7 +1417,7 @@ async fn document_upload_empty_and_missing_field() {
         "{body:?}"
     );
 
-    // Non-multipart body: FastAPI's missing-UploadFile contract.
+    // Non-multipart body: missing file -> 422.
     let (status, _headers, _body) = send(
         &api.router,
         Request::builder()
@@ -1721,8 +1698,6 @@ async fn document_upload_html_accept_303() {
     );
 }
 
-// --- System status / health ---------------------------------------------------------
-
 #[tokio::test]
 async fn fresh_status() {
     let (_temp, api) = setup(None);
@@ -1752,8 +1727,6 @@ async fn health_reports_ok() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body), json!({"status": "ok"}));
 }
-
-// --- Rename ---------------------------------------------------------------------------
 
 async fn upload_paper_title(api: &Api, title: &str) -> String {
     let (_status, _headers, body) = upload(
@@ -1995,8 +1968,6 @@ async fn rename_html_accept_303() {
     assert_eq!(json_body(&body)["title"], "303 Title");
 }
 
-// --- Form delete ------------------------------------------------------------------------
-
 #[tokio::test]
 async fn form_delete_paper_json_contract() {
     let (_temp, api) = setup(None);
@@ -2141,11 +2112,9 @@ async fn form_delete_unknown_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-// --- AI switches ----------------------------------------------------------------
-//
 // The management page posts a hidden "off" for every pass plus, when a box is
 // ticked, the checkbox's "on" after it. These cover both shapes of that
-// submission, the JSON form, and what actually reaches the database.
+// submission, the JSON form, and what reaches the database.
 
 #[tokio::test]
 async fn ai_status_lists_every_pass() {

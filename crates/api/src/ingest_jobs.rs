@@ -1,21 +1,11 @@
 //! Queued ingestion: the upload form answers at once and a worker does the work.
-//!
-//! A paper with the AI passes on takes minutes, which is far too long for a
-//! browser to wait on one response — the reader stops waiting well before that
-//! and the page in front of the user goes blank. The form therefore checks
-//! what is cheap to check, parks the upload in [`IngestQueue`] and answers with
-//! a status page. [`spawn_worker`] runs the pipeline in the background and
-//! records the outcome, which that page reads on every reload.
-//!
-//! Two things are deliberately *not* queued. Document and web ingestion still
-//! run inside their own request, and the JSON API is unchanged for every kind:
-//! the bot and other programmatic clients keep the inline `201`/`409` contract,
-//! including the typed duplicate answers the status page cannot reproduce.
-//! Only the browser form takes this path, which is what [`crate::api::wants_html`]
-//! already distinguishes. A browser replacement of a stored paper is queued
-//! too, for the same reason: it runs the whole pipeline over new bytes, and the
-//! user who clicked *Replace* is no less willing to wait for an answer than the
-//! one who filled in the upload form.
+//! A paper with the AI passes on takes minutes, far too long for one browser
+//! response. The form checks what is cheap, parks the upload in [`IngestQueue`]
+//! and answers with a status page; [`spawn_worker`] runs the pipeline in the
+//! background and records the outcome the page reads on reload. Only the
+//! browser form takes this path (`wants_html`); document and web
+//! ingestion still run inside their request, and the JSON API keeps its inline
+//! `201`/`409` contract for programmatic clients.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,29 +27,19 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
 /// Why a job a previous process left open can never be run.
 pub const ABANDONED: &str = "the backend restarted before this upload could be processed";
 
-/// What a queued job needs in order to run: the bytes, and the identity of
-/// the item to overwrite when the job is a replacement rather than a fresh
-/// ingestion.
-///
-/// The target travels with the bytes rather than in a column of the job row.
-/// The row's shape is a contract with volumes already in the field, and a
-/// replacement that could not name its target is one that should never run.
-/// The full [`ReplaceTarget`] (not just the slug) travels for the same
-/// reason: by the time the worker runs, the target's slug may belong to a
-/// different item, and only the bound identity can tell.
+/// What a queued job needs: the bytes, and — for a replacement — the identity
+/// of the item to overwrite. The target travels with the bytes (not in a job
+/// column, whose shape is a contract with existing volumes) as a full
+/// [`ReplaceTarget`]: by run time the target's slug may belong to a different
+/// item, and only the bound identity can tell.
 struct Queued {
     bytes: Vec<u8>,
     replace: Option<ReplaceTarget>,
 }
 
-/// The uploaded bytes waiting for the worker, keyed by job id.
-///
-/// Held in memory like [`crate::stash::UploadStash`], and for the same reason:
-/// the staging directory is for the book tree and is wiped on restart, so
-/// writing uploads there would buy no durability and would mix user bytes into
-/// what [`crate::orchestrator`] treats as scratch. The cap bounds what a run of
-/// uploads can hold, so a queue that is already deep answers with an error
-/// rather than growing without limit.
+/// The uploaded bytes waiting for the worker, keyed by job id, held in memory
+/// under a total size cap (a deep queue answers with [`QueueFull`] rather than
+/// growing without limit). Nothing is written to disk.
 pub struct IngestQueue {
     pending: Mutex<HashMap<i64, Queued>>,
     max_bytes: usize,
@@ -83,14 +63,9 @@ impl IngestQueue {
         self.hold(id, bytes, None)
     }
 
-    /// Hold the bytes for a queued replacement of an already stored item.
-    ///
-    /// A replacement ingests the new copy first and removes the stored item
-    /// only when the replacement commits, so a failure leaves the library
-    /// exactly as it was. The target still travels with the bytes rather than
-    /// being recovered later: the row's shape is a contract with volumes
-    /// already in the field, and a replacement that could not name its target
-    /// is one that should never run.
+    /// Hold the bytes for a queued replacement of an already stored item. A
+    /// replacement ingests the new copy first and removes the stored item only
+    /// when it commits, so a failure leaves the library exactly as it was.
     pub fn store_replacing(
         &self,
         id: i64,
@@ -139,11 +114,8 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Stop taking jobs and close out anything still open.
-    ///
-    /// The server drains HTTP requests on shutdown but this task is not one of
-    /// them, so without this a job would be cut off mid-ingestion and its
-    /// status page would keep refreshing for an answer that can never come.
+    /// Stop taking jobs and close out anything still open: the server drains
+    /// HTTP requests on shutdown but not this task.
     pub fn stop(self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Err(exc) = self.db.abandon_open_ingest_jobs(&utc_now_iso(), ABANDONED) {
@@ -193,11 +165,8 @@ pub fn spawn_worker(
 }
 
 /// Run every queued job now, on the calling thread, and report how many ran.
-///
-/// The background worker is what production uses. Tests build the app without
-/// one, and a paper is only recorded as stored once its job has actually run,
-/// so they drive the queue themselves rather than racing a worker that was
-/// never started.
+/// A test seam: tests build the app without a worker and drive the queue
+/// themselves.
 pub fn drain_pending(
     pipeline: &Pipeline,
     db: &Database,
@@ -212,11 +181,8 @@ pub fn drain_pending(
     ran
 }
 
-/// Run one claimed job to a terminal status.
-///
-/// Synchronous throughout: the pipeline blocks and holds its own lock for the
-/// whole run, so the worker wraps this in `spawn_blocking` and [`drain_pending`]
-/// calls it directly.
+/// Run one claimed job to a terminal status. Synchronous throughout (the
+/// pipeline blocks and holds its own lock for the whole run).
 fn process_claimed(
     pipeline: &Pipeline,
     db: &Database,
@@ -225,8 +191,8 @@ fn process_claimed(
     retention_days: u64,
 ) {
     let Some(queued) = queue.take(job.id) else {
-        // The row survived a restart the bytes did not. `abandon_open_ingest_jobs`
-        // normally catches this at startup; this is the race it cannot.
+        // The row survived a restart the bytes did not — the race that
+        // `abandon_open_ingest_jobs` at startup cannot catch.
         let _ = db.finish_ingest_job(
             job.id,
             "failed",
@@ -246,8 +212,7 @@ fn process_claimed(
         Ok(outcome) => ("done", outcome.paper.slug, String::new()),
         Err(exc) => {
             // A failed replacement changes nothing: the stored item is only
-            // removed when the replacement commits, so the plain failure
-            // message is the whole story.
+            // removed when the replacement commits.
             let (slug, message) = failure_detail(&exc);
             ("failed", slug, message)
         }
@@ -258,8 +223,7 @@ fn process_claimed(
             job.id
         );
     }
-    // Keep the table bounded while the process runs: pruning after each job
-    // costs one small DELETE, and the startup prune covers the backlog.
+    // Keep the table bounded while the process runs.
     prune_terminal(db, retention_days);
 }
 
@@ -275,11 +239,8 @@ pub fn prune_terminal(db: &Database, retention_days: u64) {
     }
 }
 
-/// The message and already-published slug for a failed ingestion.
-///
-/// A duplicate keeps the slug so the status page can link to the item that is
-/// already there, which is the one part of the inline `409` worth preserving
-/// now that the check happens on the background rather than in the request.
+/// The message and already-published slug for a failed ingestion. A duplicate
+/// keeps the slug so the status page can link to the stored item.
 fn failure_detail(exc: &PipelineError) -> (String, String) {
     match exc {
         PipelineError::DuplicatePaper(existing) => (
@@ -319,10 +280,7 @@ mod tests {
 
     #[test]
     fn a_replacement_carries_the_item_it_overwrites() {
-        // A queued replacement has to know what it is replacing — bound to
-        // its identity, not just its slug: the target travels with the bytes
-        // and is not recovered from the database later, and by run time the
-        // slug may belong to a different item.
+        // The target is bound to its identity, not just its slug.
         let queue = IngestQueue::new(1024);
         queue.store(1, b"pdf".to_vec()).unwrap();
         queue

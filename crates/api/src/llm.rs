@@ -1,10 +1,7 @@
 //! Shared OpenAI-compatible chat-completions client (the `OPENAI_*` settings
-//! used by summarization, Markdown cleanup and metadata repair).
-//!
-//! Port of the client plumbing each Python module (`backend/summarize.py`,
-//! `backend/md_clean.py`, `backend/meta_repair.py`) carried around: base URL
-//! normalization, Bearer auth and the fail-soft contract (every failure is
-//! logged and reported as `None` so ingestion never breaks on an LLM hiccup).
+//! used by summarization, Markdown cleanup and metadata repair). Fail-soft:
+//! every failure is logged and reported as `None` so ingestion never breaks
+//! on an LLM hiccup.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,10 +9,9 @@ use std::time::Duration;
 
 use paperflow_core::config::Settings;
 
-/// The HTTP seam of [`LlmClient`] (mirrors the bot's `HttpTransport`): every
-/// transport, HTTP-status and JSON failure surfaces as `Err`, which callers
-/// map to their fail-soft `None`. Tests inject a fake; production uses
-/// [`ReqwestTransport`].
+/// The HTTP seam of [`LlmClient`]: every transport, HTTP-status and JSON
+/// failure surfaces as `Err`, which callers map to their fail-soft `None`.
+/// Tests inject a fake; production uses [`ReqwestTransport`].
 pub trait ChatTransport: Send + Sync {
     fn post(
         &self,
@@ -78,8 +74,7 @@ impl LlmClient {
         Self::with_transport(settings, Arc::new(ReqwestTransport::new(timeout)))
     }
 
-    /// Test seam: build over an injected transport (the Python modules took
-    /// the HTTP client as a constructor argument, which the tests replaced).
+    /// Test seam: build over an injected transport.
     pub fn with_transport(settings: &Settings, transport: Arc<dyn ChatTransport>) -> Self {
         Self {
             base_url: settings.openai_base_url.trim_end_matches('/').to_string(),

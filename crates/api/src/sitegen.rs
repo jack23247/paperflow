@@ -1,25 +1,16 @@
-//! Zero-JS static site generator for the e-ink book (port of
-//! `backend/sitegen.py`, decision 31).
-//!
-//! Replaces the external ``mdbook build`` subprocess with a small in-process
-//! renderer for the exact subset of mdBook the project uses:
-//!
+//! Zero-JS static site generator for the e-ink book: an in-process renderer
+//! for the exact subset of mdBook the project uses.
 //! * ``src/SUMMARY.md`` is the table of contents; every
-//!   ``- [Label](target.md)`` entry is rendered into ``book/<target>.html``;
-//! * ``#`` headings in the SUMMARY become ``<h2>`` section headings on the
-//!   native ``toc.html`` hub;
-//! * every page is wrapped in a minimal template with a slim sticky bar and a
-//!   static ``Hub`` link back to the hub — the output contains no JavaScript;
-//! * ``manage.html`` is a zero-JS management page (PDF upload, URL ingestion,
-//!   per-article rename and delete via plain HTML forms) written into the book
-//!   root and linked from the hub's bar; it is not a SUMMARY entry, so it never
-//!   appears in the TOC;
-//! * ``50x.html`` is the themed page the reader's nginx serves for a
-//!   502/503/504 on the ``/api/`` proxy; like ``manage.html`` it lives at the
-//!   book root and is not a SUMMARY entry;
-//! * Markdown is rendered with the CommonMark preset plus the GFM ``table``
-//!   rule (comrak), so pipe tables (e.g. the paper/web metadata tables) render
-//!   as real ``<table>`` elements;
+//!   ``- [Label](target.md)`` entry renders into ``book/<target>.html``, and
+//!   ``#`` headings become ``<h2>`` sections on the native ``toc.html`` hub;
+//! * every page is wrapped in a minimal template with a slim sticky bar —
+//!   the output contains no JavaScript;
+//! * ``manage.html`` (the zero-JS management page, plain HTML forms) and
+//!   ``50x.html`` (the themed page the reader's nginx serves for a 502/503/504
+//!   on the ``/api/`` proxy) live at the book root and are not SUMMARY
+//!   entries;
+//! * Markdown is CommonMark plus the GFM ``table`` rule (comrak), so pipe
+//!   tables render as real ``<table>`` elements;
 //! * the theme is ``theme/style.css`` plus the vendored Courier Prime
 //!   ``theme/fonts/`` directory, copied into ``book/theme/``.
 
@@ -82,26 +73,22 @@ pub struct SiteGenerator {
 }
 
 impl SiteGenerator {
-    /// Attach the AI panel rendered into ``manage.html``.
-    ///
-    /// A builder rather than a ``build_book`` parameter so the many callers that
-    /// only render content pages stay unchanged.
+    /// Attach the AI panel rendered into ``manage.html`` (a builder, so
+    /// callers that only render content pages stay unchanged).
     pub fn with_ai(mut self, panel: AiPanel) -> Self {
         self.ai = Some(panel);
         self
     }
     /// The generator with the Markdown options the project relies on:
     /// CommonMark plus GFM tables (the metadata tables are pipe tables and
-    /// must render as <table> elements, not raw text). Strikethrough and
-    /// autolink stay off so the output matches the CommonMark preset the
-    /// Python pipeline used (markdown-it "commonmark" + "table").
+    /// must render as ``<table>`` elements). Strikethrough and autolink stay off.
     pub fn new() -> Self {
         let mut options = Options::default();
         options.extension.table = true;
         options.extension.strikethrough = false;
         options.extension.autolink = false;
-        // markdown-it lets raw HTML through; comrak replaces it with an
-        // omission comment unless this is set (golden-verified).
+        // Let raw HTML through (comrak would replace it with an omission
+        // comment); the notice blocks in md_clean depend on this.
         #[allow(deprecated)]
         {
             options.render.r#unsafe = true;
@@ -110,14 +97,9 @@ impl SiteGenerator {
     }
 
     /// Render every SUMMARY page plus ``toc.html`` and ``manage.html`` into
-    /// ``static_dir/book``.
-    ///
-    /// ``site_title`` is the instance name (``Settings.site_title``, from
-    /// ``SITE_TITLE`` in the environment/.env); it appears in every page's
+    /// ``static_dir/book`` and return the number of content pages written.
+    /// ``site_title`` is the instance name; it appears in every page's
     /// ``<title>`` and in the hub's menu bar.
-    ///
-    /// Returns the number of content pages written. Errors when the source
-    /// tree is missing or corrupt.
     pub fn build_book(
         &self,
         static_dir: &Path,
@@ -179,13 +161,10 @@ impl SiteGenerator {
         Ok(pages)
     }
 
-    /// Parse SUMMARY.md into sections.
-    ///
-    /// The conventional leading ``# Summary`` line is ignored; every other
-    /// heading opens a new section, and entries before the first heading form
-    /// a preamble section (``title=None``). Entries whose target is not a
-    /// local ``.md`` file (external links etc.) are skipped, and sections left
-    /// without any entry are dropped.
+    /// Parse SUMMARY.md into sections. The conventional leading ``# Summary``
+    /// line is ignored; entries before the first heading form a preamble
+    /// section (``title=None``). Non-local-``.md`` targets are skipped and
+    /// empty sections dropped.
     pub fn parse_summary(&self, summary_path: &Path) -> Result<Vec<TocSection>, GenerationError> {
         let text = fs::read_to_string(summary_path)?;
         let mut sections: Vec<TocSection> = Vec::new();
@@ -229,13 +208,10 @@ impl SiteGenerator {
         Ok(sections)
     }
 
-    /// Wrap rendered markdown in the zero-JS page template.
-    ///
-    /// ``hub=true`` renders ``toc.html``: the bar shows the Hub label, the
-    /// ``Manage`` link (to the zero-JS management page) and the instance name
-    /// instead of a Hub link. ``rel_prefix`` is the relative path from the
-    /// page back to the ``book/`` root (``"../"`` per directory level), used
-    /// for the stylesheet and the Hub href.
+    /// Wrap rendered markdown in the zero-JS page template. ``hub=true``
+    /// renders ``toc.html`` (Hub label, Manage link, instance name instead of
+    /// a Hub link). ``rel_prefix`` is the relative path from the page back to
+    /// the ``book/`` root (``"../"`` per directory level).
     pub fn render_page(
         &self,
         title: &str,
@@ -297,15 +273,10 @@ impl SiteGenerator {
         self.render_page("Hub", &parts.join("\n"), site_title, "", true)
     }
 
-    /// Render the zero-JS management page (``manage.html``).
-    ///
-    /// Plain HTML forms only (no JavaScript): PDF upload
-    /// (multipart), document upload (multipart), URL ingestion, and a
-    /// per-article rename + delete row for every ``papers/`` /
-    /// ``documents/`` / ``web/`` SUMMARY entry. All forms POST same-origin
-    /// to relative ``/api/...`` actions — the reader serves this page and
-    /// proxies ``/api/`` to the backend on the internal network. Success
-    /// answers with 303 back to the absolute ``{reader_url}/manage.html``.
+    /// Render the zero-JS management page (``manage.html``): plain HTML
+    /// forms only (uploads, URL ingestion, per-article rename + delete). All
+    /// forms POST same-origin to relative ``/api/...`` actions; success
+    /// answers with 303 back to ``{reader_url}/manage.html``.
     pub fn render_manage(&self, sections: &[TocSection], site_title: &str) -> String {
         let mut paper = vec![
             "\n<section class=\"manage-group\">".to_string(),
@@ -360,25 +331,15 @@ impl SiteGenerator {
         }
         parts.push("</main>".to_string());
         let body = parts.join("\n");
-        // The page reuses the content-page template (Hub link in the bar,
-        // rel_prefix empty since it lives at the book root); the <h1> in the
-        // body is fine here because only the hub suppresses one.
         self.render_page("Manage", &body, site_title, "", false)
     }
 
     /// The themed page the reader serves for a 502/503/504 (``50x.html``).
-    ///
-    /// The reader proxies ``/api/`` to the backend, and an ingestion runs to
-    /// completion inside the one request that started it: the backend replies
-    /// only once the item is published. A gateway error therefore usually does
-    /// *not* mean the upload was lost — it means the proxy stopped waiting,
-    /// and the item may well have been published anyway. Saying so beats
-    /// leaving the user to guess whether to upload again.
-    ///
-    /// It is generated into the book rather than shipped inside the reader
-    /// image so that it carries the configured site title and the real
-    /// stylesheet like every other page. Before the first build there is none
-    /// and nginx falls back to its own error page.
+    /// An ingestion runs inside the one request that started it, so a gateway
+    /// error usually means the proxy stopped waiting, not that the upload was
+    /// lost — the page says so. Generated into the book so it carries the
+    /// site title and stylesheet; before the first build nginx falls back to
+    /// its own error page.
     pub fn render_gateway_error(&self, site_title: &str) -> String {
         let body = "<h1>Request did not finish</h1>\n\
                     <p>The reader stopped waiting for an answer before the \
@@ -390,18 +351,9 @@ impl SiteGenerator {
         self.render_page("Request did not finish", body, site_title, "", false)
     }
 
-    /// The warning beside the upload form, or `None` when nothing makes the
-    /// ingestion slow.
-    ///
-    /// It names the switched-on passes that call the model rather than
-    /// gesturing at "the AI features": three LLM calls is what turns a few
-    /// seconds into several minutes, and the operator deserves to know which
-    /// of their own switches are responsible before pressing the button. A
-    /// pass that makes no model call (the summary of changes merely compares
-    /// two texts) is left out, so it is never blamed for a delay it cannot
-    /// cause. Nothing is said when no such pass is on, because then the
-    /// upload is no slower than it ever was, and a warning that is always
-    /// there is a warning that is ignored.
+    /// The warning beside the upload form, naming the switched-on passes
+    /// that call the model (a pass that calls no model is never blamed for
+    /// the delay). `None` when no such pass is on — then nothing is slow.
     fn render_upload_warning(&self) -> Option<String> {
         let panel = self.ai.as_ref()?;
         if !panel.configured || !panel.reachable {
@@ -425,17 +377,11 @@ impl SiteGenerator {
         ))
     }
 
-    /// The AI subheading inside the paper-upload group, or `None` when there is
-    /// nothing to say.
-    ///
-    /// It is a subheading rather than a group of its own because every pass acts
-    /// on the paper pipeline. Tickboxes are offered only while the configured
-    /// model is answering. A switch that cannot do anything is worse than no
-    /// switch, and an instance with no model configured has no AI features to
-    /// show at all. When a model *is* configured but not answering the
-    /// subheading explains instead: that failure is otherwise invisible, because
-    /// every LLM error is fail-soft and the paper still publishes — just without
-    /// a summary.
+    /// The AI subheading inside the paper-upload group, or `None` when no
+    /// model is configured. Tickboxes appear only while the model is
+    /// answering; when it is configured but not answering, the subheading
+    /// explains instead (the failure would otherwise be invisible: every LLM
+    /// error is fail-soft).
     fn render_ai_section(&self) -> Option<String> {
         let panel = self.ai.as_ref()?;
         if !panel.configured {
@@ -443,10 +389,8 @@ impl SiteGenerator {
         }
         let mut out = vec!["<h3>AI features</h3>".to_string()];
         if !panel.reachable {
-            // One line, and no model name: what a reader needs is that the
-            // model is not answering, not which endpoint that was. The page is
-            // built rather than live, so this line can outlive the outage it
-            // describes; the re-check form is what brings it back in line.
+            // No model name: the page is built rather than live, so this line
+            // can outlive the outage it describes.
             out.push("<p><em>The configured model is not reachable.</em></p>".to_string());
             out.push(Self::recheck_form());
             return Some(out.join("\n"));
@@ -455,9 +399,9 @@ impl SiteGenerator {
         for state in &panel.passes {
             let key = state.pass.as_str();
             let checked = if state.enabled { " checked" } else { "" };
-            // The hidden field precedes the tickbox so that leaving a box
-            // unticked still posts: browsers omit unchecked checkboxes, and the
-            // handler reads the last value sent for a key.
+            // The hidden field must precede the tickbox: browsers omit
+            // unchecked checkboxes, and the handler reads the last value
+            // sent for a key.
             out.push(format!(
                 "<p><input type=\"hidden\" name=\"{key}\" value=\"off\">\n\
                  <label><input type=\"checkbox\" name=\"{key}\" value=\"on\"{checked}> \
@@ -476,12 +420,8 @@ impl SiteGenerator {
         Some(out.join("\n"))
     }
 
-    /// The form behind the re-check button.
-    ///
-    /// It posts no settings: the endpoint it targets only measures the
-    /// configured endpoint again and rebuilds, which is what a reader wants
-    /// when the line above has gone stale. A form rather than a link because
-    /// measuring and rebuilding the book is not something to hang on a GET.
+    /// The form behind the re-check button: a POST, because measuring and
+    /// rebuilding the book must not hang on a GET.
     fn recheck_form() -> String {
         "<form method=\"post\" action=\"/api/system/ai/recheck\">\n\
          <input type=\"submit\" value=\"Re-check\">\n\
@@ -516,13 +456,9 @@ impl SiteGenerator {
 }
 
 /// One rename + delete form pair for a ``papers/`` / ``documents/`` /
-/// ``web/`` entry.
-///
-/// The slug is the file stem (``papers/x.md`` -> ``x``); the endpoints keep
-/// the slug in the path, which a static form action can express without
-/// JavaScript. ``kind`` maps to the API's path segment (``paper`` ->
-/// ``/api/papers``, ``document`` -> ``/api/documents``, ``web`` ->
-/// ``/api/web``).
+/// ``web/`` entry. The slug is the file stem (``papers/x.md`` -> ``x``),
+/// kept in the path so a static form action can express it; ``kind`` maps to
+/// the API's path segment via [`API_PATHS`].
 fn manage_item(entry: &TocEntry, kind: &str) -> String {
     let slug = file_stem(&entry.target);
     let segment = API_PATHS
@@ -547,7 +483,7 @@ fn rel_prefix(target: &str) -> String {
     "../".repeat(target.matches('/').count())
 }
 
-/// ``papers/x.md`` -> ``x`` (the file stem, Python ``Path.stem``).
+/// ``papers/x.md`` -> ``x`` (the file stem).
 fn file_stem(target: &str) -> String {
     let name = target.rsplit('/').next().unwrap_or(target);
     match name.rfind('.') {
@@ -557,10 +493,6 @@ fn file_stem(target: &str) -> String {
 }
 
 /// Join names for prose: `A`, `A and B`, `A, B and C`.
-///
-/// The upload warning names the passes that are switched on, and "Summarize
-/// papers, Clean up extracted Markdown and Repair weak metadata" reads better
-/// than a bare comma-separated run once there are three of them.
 fn enumerated_list(names: &[&str]) -> String {
     match names {
         [] => String::new(),
@@ -575,11 +507,9 @@ fn enumerated_list(names: &[&str]) -> String {
     }
 }
 
-/// Python's ``html.escape(value)`` (quote=True default): escape the five
-/// markup-significant characters.
-///
-/// Crate-visible because the API's error pages ([`crate::api`]) render user
-/// and database derived text through the same escaping.
+/// Escape the five markup-significant characters (quotes included).
+/// Crate-visible because the API's error pages render user and database
+/// derived text through the same escaping.
 pub(crate) fn html_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -672,8 +602,8 @@ mod tests {
             .with_ai(ai_panel(true, false))
             .render_manage(&[], "Test");
         assert!(html.contains("<h3>AI features</h3>"));
-        // One line, italic, and nothing else: a reader needs to know the model
-        // is not answering, not which endpoint that was or what happens next.
+        // No endpoint details: the reader only needs to know the model is
+        // not answering.
         assert!(
             html.contains("<p><em>The configured model is not reachable.</em></p>"),
             "{html}"
@@ -853,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn html_escape_matches_python() {
+    fn html_escape_escapes_the_five_characters() {
         assert_eq!(
             html_escape("<a href=\"x\">A & B's</a>"),
             "&lt;a href=&quot;x&quot;&gt;A &amp; B&#x27;s&lt;/a&gt;"

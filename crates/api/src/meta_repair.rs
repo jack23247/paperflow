@@ -1,18 +1,10 @@
-//! Optional LLM repair of paper metadata the heuristics left weak (port of
-//! `backend/meta_repair.py`).
-//!
-//! The heuristics in [`crate::pdf_extract`] do well on most PDFs, but galleys
-//! and theses often leave the title, author list, year, venue or DOI missing
-//! (or stuck on the "Untitled paper" placeholder). When an OpenAI-compatible
-//! endpoint is configured (the same ``OPENAI_*`` settings as summarization),
-//! [`MetadataRepairer`] sends the first-page text plus the PDF's raw info
-//! dictionary to the model and asks for exactly the missing fields as JSON.
-//!
-//! Each returned value is validated before it is merged: a junk title, an
-//! author field that is not a list, a year outside 1900-2030, or a DOI that
-//! does not look like a DOI is dropped and the heuristic value is kept. Any
-//! failure or a reply that yields no usable value returns `None` so the
-//! heuristic metadata publishes unchanged — repair can never degrade it.
+//! Optional LLM repair of paper metadata the heuristics left weak: sends the
+//! first-page text plus the PDF's raw info dictionary to an OpenAI-compatible
+//! endpoint (the same ``OPENAI_*`` settings as summarization) and asks for
+//! exactly the missing fields as JSON. Each returned value is validated before
+//! merging (junk titles, non-list authors, years outside 1900-2030 and
+//! malformed DOIs are dropped); any failure returns `None` so the heuristic
+//! metadata publishes unchanged — repair can never degrade it.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -72,7 +64,7 @@ fn fence_re() -> &'static Regex {
 
 fn doi_full_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    // `\A...\z` is the regex-crate spelling of Python's `\A...\Z` fullmatch.
+    // `\A...\z` is a fullmatch in the regex crate.
     RE.get_or_init(|| Regex::new(r#"\A10\.\d{4,9}/[^\s"')\]}<,;]+\z"#).unwrap())
 }
 
@@ -88,8 +80,7 @@ fn s(value: &Value) -> String {
         Value::String(text) => collapse_ws(text),
         Value::Number(number) => number.to_string(),
         Value::Bool(flag) => flag.to_string(),
-        // Containers have no string form worth sending; the validators drop
-        // them the same way the Python port drops unusable values.
+        // Containers have no usable string form.
         Value::Array(_) | Value::Object(_) => String::new(),
     }
 }
@@ -176,8 +167,6 @@ fn validate(name: &str, raw: &Value) -> Option<Validated> {
         }
         "doi" => {
             let doi = as_text(raw).unwrap_or_default();
-            // Python's `rstrip(".,;:")`: trim any of those chars from the
-            // end (a &str pattern to trim_end_matches would be a substring).
             let doi = doi.trim_end_matches(['.', ',', ';', ':']);
             if !doi.is_empty() && doi_full_re().is_match(doi) {
                 Some(Validated::Doi(doi.to_string()))
@@ -242,8 +231,7 @@ impl MetadataRepairer {
         }
     }
 
-    /// Test seam: build over an injected client (the Python constructor took
-    /// the HTTP client as an argument, which the tests replaced).
+    /// Test seam: build over an injected client.
     pub fn with_client(client: LlmClient) -> Self {
         Self { client }
     }
@@ -252,15 +240,10 @@ impl MetadataRepairer {
         self.client.is_configured()
     }
 
-    /// Return repaired metadata, or `None` to keep the heuristic values.
-    ///
-    /// `None` covers both "repair is unavailable" (not configured, no weak
-    /// fields, empty first page) and "the reply failed validation" (truncated,
-    /// bad JSON, unusable field values).
-    ///
-    /// The Python port opened the PDF itself; this one receives the first-page
-    /// text and the raw info dictionary the caller already extracted, so a
-    /// large PDF is never opened twice in one process.
+    /// Return repaired metadata, or `None` to keep the heuristic values
+    /// (covers both "repair is unavailable" and "the reply failed
+    /// validation"). Receives the already-extracted first-page text and raw
+    /// info dictionary so a large PDF is never opened twice.
     pub fn repair(
         &self,
         first_page: &str,
@@ -284,9 +267,9 @@ impl MetadataRepairer {
             "model": self.client.model(),
             "max_tokens": MAX_COMPLETION_TOKENS,
             "temperature": 0,
-            // The endpoint serves a reasoning model. Without this the model
-            // spends its whole budget on hidden reasoning and returns an empty
-            // (truncated) reply; with it, it answers the question directly.
+            // The endpoint serves a reasoning model: without this it spends
+            // its whole budget on hidden reasoning and returns an empty
+            // (truncated) reply.
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -331,10 +314,9 @@ impl MetadataRepairer {
         self.merge(meta, &missing, &reply)
     }
 
-    /// Apply the reply's values, one field at a time.
-    ///
-    /// Each value is validated; invalid ones are dropped so the heuristic
-    /// value is kept. Returns `None` when no usable value came back.
+    /// Apply the reply's values, one field at a time; invalid ones are
+    /// dropped so the heuristic value is kept. `None` when no usable value
+    /// came back.
     fn merge(
         &self,
         meta: &PaperMetadata,

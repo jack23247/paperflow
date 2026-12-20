@@ -1,8 +1,5 @@
-//! Tests for the optional LLM Markdown cleaner (no network, injected fake
-//! transport).
-//!
-//! Port of `backend/tests/test_md_clean.py`. The Python `_FakeClient` is
-//! replaced by the `ChatTransport` seam the Rust `LlmClient` exposes.
+//! Tests for the optional LLM Markdown cleaner (no network: the
+//! `ChatTransport` seam of `LlmClient` carries a fake).
 
 mod common;
 
@@ -26,13 +23,10 @@ fn cleaner(
     MarkdownCleaner::with_client(LlmClient::with_transport(settings, transport))
 }
 
-// --- TestEndpointNormalization -----------------------------------------------------------
-
 #[test]
 fn bare_host_gets_v1_root() {
-    // The Python suite asserted `cleaner._endpoint()` directly; the fake
-    // transport records the URL the cleaner actually posts to, which is the
-    // same value the endpoint feeds into.
+    // Asserted through the fake transport, which records the URL the cleaner
+    // actually posts to.
     for (base_url, expected) in [
         ("http://llm.local", "http://llm.local/v1/chat/completions"),
         ("http://llm.local/", "http://llm.local/v1/chat/completions"),
@@ -52,8 +46,6 @@ fn bare_host_gets_v1_root() {
         assert_eq!(transport.calls()[0].url, expected, "base_url={base_url}");
     }
 }
-
-// --- TestClean --------------------------------------------------------------------------------
 
 #[test]
 fn unconfigured_returns_none_without_calling() {
@@ -204,12 +196,8 @@ fn empty_reply_returns_none() {
     assert!(cleaner(&transport, &settings).clean(BODY).is_none());
 }
 
-// --- TestMakeCleaner ----------------------------------------------------------------------------
-
 #[test]
 fn builds_a_configured_cleaner() {
-    // Python's `make_cleaner(settings)` factory; the Rust constructor plays
-    // that role.
     let settings = llm_settings("http://llm.local/v1", "");
     assert!(MarkdownCleaner::new(&settings).is_configured());
 }

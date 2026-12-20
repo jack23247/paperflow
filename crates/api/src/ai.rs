@@ -1,18 +1,7 @@
-//! Runtime configuration of the optional LLM passes.
-//!
-//! Two questions the ingestion pipeline has to answer before it calls a model:
-//! is this pass switched on, and is the configured endpoint actually answering?
-//!
-//! The switches live in the `ai_settings` table so the management page can turn
-//! them on and off without a restart. A pass with no stored row falls back to
-//! the environment default, so an instance that never opens the page behaves
-//! exactly as it did before the switches existed.
-//!
-//! Reachability is probed rather than assumed. Every LLM failure is fail-soft by
-//! design (see [`crate::llm`]), which means an endpoint that cannot be reached
-//! looks identical to a paper that simply got no summary — the failure is
-//! invisible at ingestion time. Probing lets the management page say so instead
-//! of offering switches that would quietly do nothing.
+//! Runtime configuration of the optional LLM passes: is a pass switched on
+//! (the `ai_settings` table, falling back to the environment default) and is
+//! the configured endpoint answering (probed, since LLM failures are
+//! fail-soft and would otherwise be invisible at ingestion time).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,32 +12,25 @@ use paperflow_core::models::AiPass;
 
 use crate::llm::{LlmClient, DEFAULT_MODEL};
 
-/// How long a reachability probe may take. Deliberately short: the probe runs
-/// while a site is being built, and an endpoint that is not answering must not
-/// be able to stall a build.
+/// How long a reachability probe may take; short so a dead endpoint cannot
+/// stall a site build.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long a probe result is reused. Builds happen on every ingestion, rename
-/// and delete, so re-probing each time would add a round trip to all of them;
-/// this bounds it to one probe a minute while keeping the page honest.
+/// How long a probe result is reused, bounding probes to one a minute.
 const PROBE_TTL: Duration = Duration::from_secs(60);
 
-/// The seam for the reachability probe (mirrors [`crate::llm::ChatTransport`]):
-/// tests inject a fixed answer, production uses [`ReqwestProbe`].
+/// The seam for the reachability probe: tests inject a fixed answer,
+/// production uses [`ReqwestProbe`].
 pub trait ReachabilityProbe: Send + Sync {
     /// Whether `models_url` is serving. Implemented as "did we get any HTTP
-    /// answer at all", so an auth or routing error still counts as reachable —
-    /// the endpoint exists, which is all the page needs to know before offering
-    /// switches. Only a transport failure means unreachable.
+    /// answer at all", so an auth or routing error still counts as reachable;
+    /// only a transport failure means unreachable.
     fn reachable(&self, models_url: &str) -> bool;
 }
 
-/// Production probe: a blocking GET with [`PROBE_TIMEOUT`].
-///
-/// Deliberately holds no client. A `reqwest::blocking` client owns a background
-/// runtime, and dropping that runtime from an async context panics — which is
-/// exactly what happens when a test drops the pipeline it built. The probe runs
-/// at most once per [`PROBE_TTL`], so building one per call costs nothing.
+/// Production probe: a blocking GET with `PROBE_TIMEOUT`. Holds no client —
+/// a `reqwest::blocking` client owns a background runtime whose drop from an
+/// async context panics; building one per call is cheap at `PROBE_TTL`.
 pub struct ReqwestProbe;
 
 impl ReqwestProbe {
@@ -72,8 +54,7 @@ impl ReachabilityProbe for ReqwestProbe {
     }
 }
 
-/// A probe that always answers, used where reachability is forced on and no
-/// request should ever be made.
+/// A probe that always answers, used where reachability is forced on.
 struct AlwaysReachable;
 
 impl ReachabilityProbe for AlwaysReachable {
@@ -88,9 +69,8 @@ pub struct AiPassState {
     pub pass: AiPass,
     /// Whether the pass would run on the next ingestion.
     pub enabled: bool,
-    /// Whether the operator chose this from the page. `false` means the
-    /// environment default is still in force, which the page shows so a
-    /// surprising tick can be traced back to `.env`.
+    /// Whether the operator chose this from the page; `false` means the
+    /// environment default is still in force.
     pub chosen: bool,
 }
 
@@ -108,9 +88,8 @@ pub struct AiPanel {
 }
 
 impl AiPanel {
-    /// Whether the tickboxes can be offered. Switches are only meaningful when
-    /// there is an endpoint and it is answering; otherwise the page explains
-    /// instead of showing controls that would do nothing.
+    /// Whether the tickboxes can be offered: an endpoint exists and is
+    /// answering.
     pub fn switchable(&self) -> bool {
         self.configured && self.reachable
     }
@@ -126,10 +105,8 @@ impl AiPanel {
     }
 }
 
-/// Resolves the effective state of the LLM passes for one pipeline.
-///
-/// Holds the probe cache, which is why it is a struct rather than a function:
-/// the answer is reused for [`PROBE_TTL`] so a build never pays for a probe.
+/// Resolves the effective state of the LLM passes for one pipeline, holding
+/// the probe cache (results are reused for `PROBE_TTL`).
 pub struct AiState {
     settings: Settings,
     db: Arc<Database>,
@@ -146,13 +123,8 @@ impl AiState {
         Self::with_probe(settings, db, Arc::new(ReqwestProbe::new()))
     }
 
-    /// A state in which every pass is on and the endpoint counts as reachable.
-    ///
-    /// [`crate::orchestrator::Pipeline::with_components`] uses this. A test that
-    /// injects the LLM components has already decided they run; gating them on
-    /// the environment flags — which the test settings turn off — would silently
-    /// disable the very passes under test. Nothing is probed, so no test reaches
-    /// the network through this.
+    /// A state in which every pass is on and the endpoint counts as
+    /// reachable, without probing.
     pub fn for_injected_components(settings: Settings, db: Arc<Database>) -> Self {
         Self {
             settings,
@@ -194,9 +166,7 @@ impl AiState {
     }
 
     /// Whether the configured endpoint is answering, reusing a recent probe.
-    ///
-    /// An unconfigured endpoint is never reachable and never probed, so an
-    /// instance without an LLM pays nothing here.
+    /// An unconfigured endpoint is never reachable and never probed.
     pub fn reachable(&self) -> bool {
         if self.forced {
             return true;
@@ -234,11 +204,8 @@ impl AiState {
         }
     }
 
-    /// Whether `pass` would run on the next ingestion.
-    ///
-    /// Reads no probe: a pass can be enabled while the endpoint is down, and
-    /// the ingestion stays fail-soft. Only the page's tickboxes are gated on
-    /// reachability.
+    /// Whether `pass` would run on the next ingestion. Reads no probe:
+    /// reachability only gates the page's tickboxes.
     pub fn enabled(&self, pass: AiPass) -> bool {
         if self.forced {
             return true;
@@ -294,8 +261,7 @@ mod tests {
         }
     }
 
-    /// A probe that records the URL it was asked about, so the normalization is
-    /// covered without a server.
+    /// A probe that records the URL it was asked about.
     struct RecordingProbe {
         seen: Mutex<Vec<String>>,
     }
@@ -311,8 +277,8 @@ mod tests {
         let mut settings = Settings::from_env().unwrap();
         settings.openai_base_url = "http://llm.example:1234".to_string();
         settings.openai_model = String::new();
-        // Hermetic: the ambient environment may carry the instance's own flags,
-        // and these tests are about the stored-preference precedence.
+        // Hermetic: the ambient environment may carry the instance's own
+        // flags.
         settings.enable_summarization = None;
         settings.enable_md_cleanup = None;
         settings.enable_cleanup_summary = None;
@@ -366,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_negative_probe_is_not_cached_so_recovery_shows_up() {
-        // Caching "unreachable" would hide a recovered endpoint for a whole TTL.
+        // Negative results are not cached, so a recovered endpoint shows up.
         let (_dir, db) = db();
         let state = AiState::with_probe(settings(), db, Arc::new(FixedProbe(false)));
         assert!(!state.reachable());

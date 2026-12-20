@@ -1,6 +1,4 @@
 //! Minimal client for the Telegram Bot API (long polling).
-//!
-//! Port of `bot.main.TelegramApi`.
 
 use std::sync::Arc;
 
@@ -30,11 +28,9 @@ impl TelegramApi {
         }
     }
 
-    /// Call one Bot API JSON-RPC method and return its `result`.
-    ///
-    /// An empty payload sends no body (like `httpx` `json=None`). HTTP 429
-    /// raises [`BotError::RateLimited`]; a non-JSON body or an `ok:false`
-    /// envelope raises [`BotError::Api`].
+    /// Call one Bot API JSON-RPC method and return its `result`. An empty
+    /// payload sends no body. HTTP 429 raises [`BotError::RateLimited`]; a
+    /// non-JSON body or an `ok:false` envelope raises [`BotError::Api`].
     pub async fn call(&self, method: &str, payload: Value) -> Result<Value, BotError> {
         let url = format!("{}/bot{}/{}", self.api_base, self.token, method);
         let has_payload = payload.as_object().is_some_and(|o| !o.is_empty());
@@ -114,7 +110,6 @@ impl TelegramApi {
 
     /// Send a chat message carrying an inline keyboard, returning the sent
     /// message (the caller needs its `message_id` to edit it later).
-    ///
     /// `rows` is the `inline_keyboard` array: one entry per visual row, each a
     /// list of button objects.
     pub async fn send_message_with_keyboard(
@@ -132,7 +127,6 @@ impl TelegramApi {
     }
 
     /// Replace the text and keyboard of a message the bot sent.
-    ///
     /// An empty `rows` clears the keyboard, which is how a panel that stopped
     /// being switchable takes its buttons away.
     pub async fn edit_message_text(
@@ -152,7 +146,6 @@ impl TelegramApi {
     }
 
     /// Acknowledge an inline-keyboard press, stopping its loading spinner.
-    ///
     /// `text` is optional and shows as a brief notice to the user; Telegram
     /// caps it at 200 characters.
     pub async fn answer_callback_query(
@@ -205,11 +198,8 @@ impl TelegramApi {
     }
 }
 
-/// Read `parameters.retry_after` from a 429 body, defaulting to 5s.
-///
-/// Mirrors the Python `int(params.get("retry_after", 5))` with its
-/// ValueError/TypeError fallback: numbers truncate, numeric strings parse,
-/// anything else falls back to 5.
+/// Read `parameters.retry_after` from a 429 body, defaulting to 5s:
+/// numbers truncate, numeric strings parse, anything else falls back to 5.
 fn retry_after(body: &[u8]) -> i64 {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return 5;
@@ -227,8 +217,8 @@ fn retry_after(body: &[u8]) -> i64 {
     }
 }
 
-/// Python truthiness for JSON values: `None`/`False`/`0`/`""`/`[]`/`{}` are
-/// falsy, everything else truthy.
+/// JSON-value truthiness: Null/`False`/`0`/`""`/`[]`/`{}` are falsy,
+/// everything else truthy.
 fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,

@@ -1,13 +1,6 @@
-# Paperflow — Telegram bot (Rust)
-#
-# Long-polls the Telegram Bot API (no inbound ports) and forwards article
-# URLs to the backend over HTTP only (PAPERFLOW_API_URL). READER_URL is the
-# base URL used to build reader links in bot replies. The bot is disabled
-# (the process parks) unless TELEGRAM_BOT_TOKEN is set.
-#
-# Multi-stage build, mirroring docker/backend/Dockerfile: the builder
-# compiles the workspace binary (OpenSSL headers + C toolchain for the TLS
-# stack), the runtime is plain debian-slim with the TLS roots.
+# Paperflow — Telegram bot (Rust): long-polls the Telegram Bot API (no
+# inbound ports) and forwards article URLs to the backend over HTTP only
+# (PAPERFLOW_API_URL). Multi-stage build mirroring docker/backend/Dockerfile.
 FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update \
@@ -16,9 +9,8 @@ RUN apt-get update \
 
 WORKDIR /build
 
-# Manifests first, sources second (see docker/backend/Dockerfile). The
-# workspace root lists all three crates as members, so every member's
-# manifest must exist for resolution even though only the bot is built.
+# Every workspace member's manifest must exist for resolution even though
+# only the bot is built.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/core/Cargo.toml crates/core/
 COPY crates/api/Cargo.toml crates/api/
@@ -31,11 +23,10 @@ RUN cargo fetch --locked
 COPY crates/ crates/
 RUN cargo build --release --locked -p paperflow-bot
 
-# --- runtime -----------------------------------------------------------------
 FROM debian:bookworm-slim
 
-# ca-certificates + libssl3: TLS roots and the OpenSSL runtime for
-# reqwest (native-tls).
+# ca-certificates + libssl3: TLS roots and the OpenSSL runtime for reqwest
+# (native-tls).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*

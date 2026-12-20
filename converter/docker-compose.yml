@@ -1,14 +1,8 @@
-# Paperflow converter — internal-only markitdown conversion service
-# (no exposed ports)
-#
-# Converts PDF/DOCX/PPTX/XLSX/EPUB byte streams to Markdown for the backend
-# (CONVERTER_URL). Never reachable from outside the compose network; the
-# absence of published ports is deliberate, not an oversight.
-#
-# Standalone deployment: `docker compose up --build` from this directory runs
-# just the converter (project `paperflow-converter`). The backend compose file
-# includes this one — the backend depends on it — and the repo-root
-# docker-compose.yml includes it as well for the full stack.
+# Paperflow converter — internal-only markitdown conversion service:
+# converts PDF/DOCX/PPTX/XLSX/EPUB byte streams to Markdown for the backend
+# (CONVERTER_URL). It publishes no ports and is never reachable from outside
+# the compose network. `docker compose up --build` from this directory runs just
+# the converter; the backend and repo-root compose files include this one.
 name: paperflow-converter
 
 services:
@@ -18,8 +12,7 @@ services:
       dockerfile: Dockerfile
     image: paperflow-converter
     environment:
-      # Request-body cap; kept in step with the upload limit so the two
-      # services can never disagree about what is "too big".
+      # Request-body cap, kept in step with the backend's upload limit.
       MAX_CONVERT_MB: ${MAX_UPLOAD_MB:-50}
     healthcheck:
       test:

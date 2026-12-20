@@ -1,21 +1,8 @@
-# Paperflow backend — REST API + site generation pipeline (Rust, port
-# 8000). The host port binds to 127.0.0.1 only: the API is never published
-# to the network; the reader proxies /api/ for management traffic.
-#
-# Standalone deployment: `docker compose up --build` from this directory
-# brings up just the backend (project `paperflow-backend`). State lives in
-# the storage/ directories at the repo root (see the volume comments below).
-# The repo-root docker-compose.yml includes this file for the full stack;
-# the root project name then overrides this one.
-#
-# The build context is the repo root (../..): the image is built from the
-# Cargo workspace (Cargo.toml + crates/ at the root), so the root
-# .dockerignore applies.
-#
-# The backend depends on the converter sidecar (document/PDF conversion via
-# markitdown), so this file includes it — a standalone backend deployment
-# brings the converter up with it, exactly like docker/bot/ includes this
-# file to pull in its backend dependency.
+# Paperflow backend — REST API + site generation pipeline (Rust, port 8000).
+# The host port binds to 127.0.0.1 only: the API is never published to the
+# network; the reader proxies /api/ for management traffic. The build context
+# is the repo root (../..), so the root .dockerignore applies. Includes the
+# converter sidecar, so a standalone backend deployment brings it up too.
 name: paperflow-backend
 
 include:
@@ -32,10 +19,8 @@ services:
       SITE_TITLE: ${SITE_TITLE:-Paperflow}
       DATA_DIR: /data
       STATIC_DIR: /static
-      # Container-side bind address and port are fixed constants: the
-      # reader's proxy, the bot and the healthcheck all reference 8000
-      # internally. Host exposure is controlled solely by the ports mapping
-      # below (loopback-only).
+      # Fixed constants: the reader's proxy, the bot and the healthcheck all
+      # reference port 8000 internally.
       API_HOST: 0.0.0.0
       API_PORT: "8000"
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
@@ -46,30 +31,20 @@ services:
       ENABLE_MD_CLEANUP: ${ENABLE_MD_CLEANUP:-}
       ENABLE_CLEANUP_SUMMARY: ${ENABLE_CLEANUP_SUMMARY:-}
       ENABLE_META_REPAIR: ${ENABLE_META_REPAIR:-}
-      # Browser-reachable base URL (interpolated from the host .env like the
-      # OPENAI_* vars above): READER_URL builds the absolute 303 redirect
-      # target after a form-based API call. The management page's forms post
-      # same-origin to relative /api/ actions, which the reader proxies to
-      # this service — no public API base URL is needed.
+      # Browser-reachable base URL of the reader: builds the absolute 303
+      # redirect target after a form-based API call.
       READER_URL: ${READER_URL:-}
-      # Converter sidecar as reachable inside the compose network. Hardcoded
-      # (not interpolated from the host .env) like the bot's PAPERFLOW_API_URL:
-      # it is a service-to-service URL, and a host value would be unreachable
-      # from inside the container network.
+      # Service-to-service URL inside the compose network; hardcoded, a host
+      # value would be unreachable from here.
       CONVERTER_URL: http://converter:8000
     volumes:
-      # Bind-mounted host directories (paths relative to this file, i.e.
-      # the repo root's storage/), so a deploy can back up its state as
-      # plain files without any Docker-specific step:
       #   storage/data   — SQLite database + in-flight build work dir
       #   storage/static — documentation source tree + built site
       - ../../storage/data:/data
       - ../../storage/static:/static
     ports:
-      # Loopback-only on purpose: the API is not reachable from the network.
-      # Management traffic goes through the reader's /api/ proxy
-      # (reader/nginx/reader.conf, optionally behind MANAGE_USER/MANAGE_PASSWORD);
-      # this binding serves host-local operations only (curl, local tooling).
+      # Loopback-only: management traffic goes through the reader's /api/
+      # proxy; this binding serves host-local operations only.
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     depends_on:
       converter:

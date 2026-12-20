@@ -1,6 +1,4 @@
 //! Reply text, URL extraction and the article-ingestion flow.
-//!
-//! Port of the message constants and reply builders from `bot.main`.
 
 use std::sync::LazyLock;
 
@@ -15,8 +13,8 @@ pub const USAGE: &str = "Send me a link to a web article (https://...), a PDF pa
 document (.docx, .pptx, .xlsx, .epub, .md, .txt) and I will add it to Paperflow. Files must be \
 20 MB or smaller. I will reply with the reader link once it is ingested. Send /ai to turn the AI \
 features on or off.";
-/// Python: `HINT = "I could not find ..." + USAGE` (a const expression is
-/// not possible with a const suffix, hence the lazy static).
+/// USAGE with a "could not find" prefix; a lazy static because a const
+/// cannot be formatted.
 pub static HINT: LazyLock<String> = LazyLock::new(|| {
     format!("I could not find an http(s) link or a supported document in that message. {USAGE}")
 });
@@ -50,7 +48,6 @@ pub fn extract_url(text: &str) -> Option<String> {
 
 /// Full reader URL for an API body (the backend returns a relative path).
 pub fn reader_link(settings: &BotSettings, body: &Value) -> String {
-    // Python: `str(body.get("reader_url") or "")` — missing/falsy => "".
     let path = body
         .get("reader_url")
         .and_then(Value::as_str)

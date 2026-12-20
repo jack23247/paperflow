@@ -1,9 +1,6 @@
-//! HTTP transport seam (the `httpx.AsyncClient` equivalent).
-//!
-//! The Telegram and Paperflow clients talk to the network exclusively through
-//! [`HttpTransport`], so tests can script replies and transport failures with
-//! a fake (mirroring `httpx.MockTransport`) while production runs on
-//! [`ReqwestTransport`].
+//! HTTP transport seam: the Telegram and Paperflow clients talk to the
+//! network exclusively through [`HttpTransport`], so tests can script
+//! replies with a fake while production runs on [`ReqwestTransport`].
 
 use std::time::Duration;
 
@@ -21,7 +18,7 @@ pub struct HttpRequest {
     pub method: HttpMethod,
     pub url: String,
     pub content_type: Option<String>,
-    /// Request body (empty for bodyless posts, like `httpx` `json=None`).
+    /// Request body (empty for bodyless posts).
     pub body: Vec<u8>,
     /// Per-request timeout override (`None` => the client default).
     pub timeout: Option<Duration>,
@@ -57,8 +54,7 @@ pub struct ReqwestTransport {
 }
 
 impl ReqwestTransport {
-    /// Build the standard client: 60s request timeout, 10s connect timeout
-    /// (the `httpx.Timeout(60.0, connect=10.0)` from the Python entry point).
+    /// Build the standard client: 60s request timeout, 10s connect timeout.
     pub fn standard() -> Result<Self, crate::error::BotError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
@@ -104,8 +100,8 @@ impl HttpTransport for ReqwestTransport {
     }
 }
 
-/// The Python `_json_body` helper: parse a response as JSON, anything that
-/// is not a JSON object becomes `{}`.
+/// Parse a response as JSON; anything that is not a JSON object becomes
+/// `{}`.
 pub fn json_body(bytes: &[u8]) -> Value {
     serde_json::from_slice::<Value>(bytes)
         .ok()
@@ -113,8 +109,7 @@ pub fn json_body(bytes: &[u8]) -> Value {
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
 }
 
-/// Build the multipart body for a paper upload, matching the layout `httpx`
-/// produces for `files={"file": (filename, data, "application/pdf")}`.
+/// Build the multipart body for a file upload (multipart `file` field).
 /// Returns the content type (boundary included) and the body bytes.
 pub fn upload_multipart(filename: &str, data: &[u8]) -> (String, Vec<u8>) {
     let safe_filename: String = filename

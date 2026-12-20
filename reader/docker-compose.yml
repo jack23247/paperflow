@@ -1,15 +1,9 @@
-# Paperflow reader — read-only static e-ink reader (port 8080)
-#
-# Serves the built site (static/book) with nginx from the shared static
-# volume; the content is produced by the backend, so this file includes
-# docker/backend/docker-compose.yml and starts the reader only once the backend is
-# healthy.
-#
-# Standalone deployment: `docker compose up --build` from this directory
-# brings up the reader plus its backend dependency under project
-# `paperflow-reader` (state in the storage/ directories at the repo root).
-# The repo-root docker-compose.yml includes this file for the full stack;
-# the root project name then overrides this one.
+# Paperflow reader — read-only static e-ink reader (port 8080). Includes
+# docker/backend/docker-compose.yml, so the reader starts only once the
+# backend is healthy. `docker compose up --build` from this directory brings
+# up the reader plus its backend dependency (state in the repo-root storage/
+# directories); the repo-root docker-compose.yml includes this file for the
+# full stack.
 name: paperflow-reader
 
 include:
@@ -31,18 +25,14 @@ services:
       - /var/log/nginx
     environment:
       # Optional HTTP basic auth for the management page and the /api/
-      # proxy (both locations share one realm; the entrypoint writes the
-      # htpasswd file and the auth snippet it includes). Left empty by
-      # default: the admin surface stays open, as before.
+      # proxy; empty => the admin surface stays open.
       MANAGE_USER: ${MANAGE_USER:-}
       MANAGE_PASSWORD: ${MANAGE_PASSWORD:-}
     volumes:
-      # Read-only bind of the repo-root storage/static directory (path
-      # relative to this file); the backend produces the content there.
+      # Read-only bind of the repo-root storage/static (the backend produces
+      # the content there).
       - ../storage/static:/static:ro
-      # The user-agent list that withholds the vendored Courier Prime from old
-      # browsers. Bind-mounted so retuning it is an edit plus a restart, with
-      # no image rebuild; the entrypoint reads it at start (see entrypoint.sh).
+      # Font user-agent gate; bind-mounted so retuning needs only a restart.
       - ../reader/nginx/old-user-agents.conf:/etc/nginx/paperflow/old-user-agents.conf:ro
     ports:
       - "${READER_PORT:-8080}:8080"

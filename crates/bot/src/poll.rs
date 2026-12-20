@@ -1,5 +1,5 @@
 //! The long-polling loop, the disabled-bot park loop, and the polling
-//! constants. Port of `bot.main.poll_loop` / `bot.main.park`.
+//! constants.
 
 use std::time::Duration;
 
@@ -24,9 +24,8 @@ pub const TELEGRAM_MAX_DOWNLOAD_BYTES: i64 = 20 * 1024 * 1024;
 /// PDF download + paper ingestion (LLM + build).
 pub const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Injected sleep function (the `bot_main.SleepFn` equivalent): sleeps for
-/// `delay` seconds; an error aborts the surrounding loop and propagates to
-/// the caller (tests raise `Stop`/`Cancelled` from here).
+/// Injected sleep function: sleeps for `delay` seconds; an error aborts the
+/// surrounding loop and propagates to the caller.
 #[async_trait::async_trait]
 pub trait Sleeper: Send + Sync {
     async fn sleep(&self, delay: f64) -> Result<(), BotError>;
@@ -44,7 +43,6 @@ impl Sleeper for TokioSleeper {
 }
 
 /// Long-poll the Bot API forever, processing each incoming message.
-///
 /// * 429 responses honor `retry_after` (capped at `MAX_RETRY_AFTER`).
 /// * API/transport errors use capped exponential backoff.
 /// * A single bad update is logged and never kills the loop.
@@ -76,8 +74,7 @@ pub async fn poll_loop(
                 backoff = (backoff * 2.0).min(MAX_BACKOFF);
                 continue;
             }
-            // Control-flow errors (Stop/Cancelled) propagate unwrapped,
-            // matching the Python behavior for non-HTTP exceptions.
+            // Control-flow errors (Stop/Cancelled) propagate unwrapped.
             Err(other) => return Err(other),
             Ok(updates) => updates,
         };
@@ -90,8 +87,8 @@ pub async fn poll_loop(
             offset = Some(max + 1);
         }
         for update in &updates {
-            // A single bad update is logged and never kills the loop (any
-            // error, including control-flow ones — Python `except Exception`).
+            // A single bad update is logged and never kills the loop,
+            // including control-flow errors.
             if let Err(err) = handle_update(settings, api, paperflow, update).await {
                 tracing::error!("unhandled error while processing update: {err}");
             }

@@ -1,25 +1,13 @@
 #!/bin/sh
-# Paperflow reader entrypoint — optional HTTP basic auth for the admin surface.
-#
-# The reader serves the public book and gates two locations behind HTTP
-# basic auth: the management page (manage.html) and the /api/ proxy it
-# posts to (see reader.conf, which `include`s the snippet below in both).
-#
-# Auth is opt-in: when MANAGE_USER and MANAGE_PASSWORD are both non-empty,
-# this script writes
-#   /var/run/paperflow/htpasswd — the user file (htpasswd -m, MD5-crypt,
-#                                 a format nginx auth_basic accepts), and
-#   /var/run/paperflow/auth.inc — the auth_basic/auth_basic_user_file pair
-#                                 included by both gated locations.
-# When either variable is empty, auth.inc is written empty, which is a no-op
-# include: the admin surface stays open (the default, matching the rest of
-# the project's env-driven configuration). Both locations share one realm
-# name, so a browser that authenticated for the manage page re-sends the
-# cached credentials on the same-origin form POSTs and on the 303 redirect
-# back to manage.html — no second prompt.
-#
-# Generated files live under /var/run/paperflow (a tmpfs mounted by
-# docker-compose), so the service's read-only root filesystem is untouched.
+# Paperflow reader entrypoint — generates the snippets reader.conf includes,
+# then starts nginx. With MANAGE_USER and MANAGE_PASSWORD both non-empty,
+# writes:
+#   /var/run/paperflow/htpasswd — htpasswd -m (MD5-crypt) user file
+#   /var/run/paperflow/auth.inc — the auth_basic pair gating /manage.html
+#                                 and the /api/ proxy (one shared realm)
+# When either variable is empty, auth.inc is written empty: a no-op include,
+# the admin surface stays open. Generated files live under /var/run (a tmpfs
+# mounted by docker-compose); the root filesystem is read-only.
 set -eu
 
 AUTH_DIR=/var/run/paperflow
@@ -37,9 +25,6 @@ if [ -n "$user" ] && [ -n "$password" ]; then
     echo "reader: basic auth enabled for /manage.html and /api/ (user: $user)"
 else
     : > "$AUTH_DIR/auth.inc"
-    # Loud on purpose: an open management surface is the right default only
-    # on a trusted, isolated network, and that is exactly the assumption an
-    # operator exposing the reader is most likely to get wrong.
     {
         echo "reader: ================================================================"
         echo "reader: WARNING: management is UNAUTHENTICATED."
@@ -51,21 +36,15 @@ else
     } >&2
 fi
 
-# The user-agent gate for the vendored fonts. The list itself is a plain
-# bind-mounted file (reader/nginx/old-user-agents.conf), so an operator can
-# retune which agents are denied Courier Prime without touching code or
-# rebuilding the image; this turns it into the snippet reader.conf includes.
-# An empty list writes an empty snippet, which is a no-op include: everyone is
-# served the fonts.
+# Turn the user-agent list into the font-gate snippet reader.conf includes;
+# an empty list writes an empty (no-op) snippet.
 UA_LIST=/etc/nginx/paperflow/old-user-agents.conf
 FONT_GATE="$AUTH_DIR/font-gate.inc"
 : > "$FONT_GATE"
 
 if [ -r "$UA_LIST" ]; then
-    # Strip comments and surrounding whitespace, then drop blank lines. A
-    # pattern holding a double quote would close the nginx string early and
-    # stop nginx from starting, so those lines are reported and dropped rather
-    # than allowed to take the reader down.
+    # Patterns containing a double quote are dropped: it would close the
+    # nginx string early and stop nginx from starting.
     patterns=$(sed -e 's/#.*$//' "$UA_LIST" \
         | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
         | grep -v '^$' || true)

@@ -1,68 +1,16 @@
 //! axum HTTP layer: the REST contract for the admin UI and programmatic use
-//! (port of `backend/api.py`).
-//!
-//! Required endpoints:
-//!
-//! * ``POST /api/papers/upload`` — process a new paper PDF
-//!   (409 on duplicate DOI or byte-identical re-upload, 400 on a non-PDF or
-//!   unreadable PDF, 413 on size overflow).
-//! * ``GET /api/system/status`` — pipeline health, storage usage, build status.
-//! * ``GET /api/system/ai`` — the LLM passes and whether the endpoint answers.
-//! * ``POST /api/system/ai`` — store the management page's AI tickboxes and
-//!   rebuild, so ``manage.html`` shows the state that was just saved. A pass
-//!   absent from the body is left alone.
-//!
-//! Small additional endpoints the Web UI needs (library inspector, content
-//! deletion, web-article ingestion):
-//!
-//! * ``GET /api/papers`` / ``GET /api/papers/{slug}`` / ``DELETE /api/papers/{slug}``
-//! * ``GET /api/web`` / ``POST /api/web`` / ``GET /api/web/{slug}`` /
-//!   ``DELETE /api/web/{slug}`` — ingest web articles by URL (409 on duplicate URL)
-//! * ``POST /api/documents/upload`` — ingest a Pipeline C document (409 on a
-//!   byte-identical re-upload; *different* bytes with a colliding title still
-//!   get a ``-2`` slug suffix)
-//! * ``POST /api/papers/{slug}/rename`` / ``POST /api/web/{slug}/rename`` — rename
-//!   an item's title (404 unknown slug, 400 empty title); accept JSON or a form
-//!   ``title`` field, since the zero-JS management page posts plain forms.
-//!   Browsers (``Accept`` contains ``text/html``) get a 303 back to the
-//!   management page; JSON clients get the renamed record.
-//! * ``POST /api/papers/{slug}/delete`` / ``POST /api/web/{slug}/delete`` — form
-//!   friendly deletion for the zero-JS management page (HTML forms cannot send
-//!   ``DELETE``); browsers get a 303 back to the management page, other clients
-//!   ``{"slug": ..., "deleted": true}``, 404 unknown slug. JSON clients keep
-//!   using ``DELETE``.
-//! * Form-based uploads and web ingestion (``POST /api/papers/upload`` and
-//!   ``POST /api/web`` from the management page) also answer the browser with a
-//!   303; JSON clients keep the 201 JSON contract on both.
-//! * ``POST /api/papers/{slug}/replace`` / ``POST /api/documents/{slug}/replace``
-//!   / ``POST /api/web/{slug}/replace`` — overwrite an item after a duplicate
-//!   was rejected (410 once the stashed upload has expired or been used). An
-//!   upload replaces itself with bytes held briefly by ``UploadStash``, because
-//!   a browser cannot resend a file input; an article re-posts its URL. The
-//!   replacement is bound to the stored item's immutable row id (carried by
-//!   the stash or, for articles, by a ``target_id`` form field): a
-//!   confirmation whose target was deleted and whose slug reused by another
-//!   item answers 409 instead of destroying the newer one — the id is never
-//!   reused, so even records sharing a slug and a whole-second ``created_at``
-//!   stay apart.
-//! * ``GET /health`` — liveness probe (200 JSON, no database access)
-//!
-//! The 303 target is an absolute ``{reader_url}/manage.html`` URL (``READER_URL``
-//! in the environment): the management page is served by the reader, a
-//! different origin from the API, so a relative ``Location`` would 404 in the
-//! browser.
-//!
-//! **Failure representation.** Every form-capable endpoint answers a browser
-//! (``Accept`` contains ``text/html``) with a small themed HTML error page that
-//! links back to the management page — and, for a duplicate, to the item that
-//! is already stored — instead of a raw JSON blob. The status code is
-//! unchanged; JSON clients keep the documented ``detail`` body byte for byte.
-//! Read-only and ``DELETE`` endpoints have no form caller and always answer
-//! JSON.
-//!
-//! Bodies are parsed manually (no framework validation layer) so every status
-//! code and ``detail`` string matches the Python contract byte for byte; JSON
-//! responses use typed structs so key order matches the pydantic models.
+//! (endpoint table in README.md; per-handler docs below). Cross-cutting rules:
+//! * Form-capable endpoints answer a browser (``Accept: text/html``) with a
+//!   themed HTML page — a 303 back to ``manage.html`` on success, a themed
+//!   error page on failure — while JSON clients keep the documented
+//!   ``detail`` body byte for byte. Read-only and ``DELETE`` endpoints always
+//!   answer JSON.
+//! * Redirect targets are absolute ``{reader_url}/manage.html`` URLs: the
+//!   reader is a different origin from the API, so a relative ``Location``
+//!   would 404 in the browser.
+//! * Bodies are parsed manually (no framework validation layer) so every
+//!   status code and ``detail`` string is exactly the documented one; JSON
+//!   responses use typed structs so the key order is stable.
 
 use std::sync::Arc;
 
@@ -90,13 +38,6 @@ use crate::orchestrator::{
 };
 use crate::site_coord::{BookCoordinator, BuildError};
 use crate::stash::UploadStash;
-
-// --- Request/response models ---------------------------------------------------
-//
-// Field order mirrors the pydantic models exactly (JSON key stability),
-// except for the additive `id` first field: the row's immutable identity,
-// which replacement confirmations bind to (a programmatic client reads it
-// here, a browser gets it from the duplicate page's hidden field).
 
 #[derive(Serialize)]
 struct PaperResponse {
@@ -236,8 +177,6 @@ fn build_response(build: &BuildRecord) -> BuildResponse {
     }
 }
 
-// --- Response helpers -----------------------------------------------------------
-
 fn json(status: StatusCode, value: impl Serialize) -> Response {
     (status, axum::Json(value)).into_response()
 }
@@ -251,18 +190,16 @@ fn detail(status: StatusCode, message: &str) -> Response {
     )
 }
 
-/// 500 for unhandled internal errors, matching FastAPI's default body.
+/// 500 for unhandled internal errors.
 fn internal_error() -> Response {
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
 }
 
-/// True when the caller is a browser expecting an HTML page.
-///
-/// Browsers send ``text/html`` in ``Accept`` on form submissions, while
-/// programmatic clients (curl, the bot) send ``*/*`` or a JSON media type.
-/// This is the discriminator that lets form-driven endpoints answer a browser
-/// with a 303 to the management page while keeping the JSON contract for
-/// programmatic clients.
+/// True when the caller is a browser expecting an HTML page: browsers send
+/// ``text/html`` in ``Accept`` on form submissions, programmatic clients
+/// (curl, the bot) send ``*/*`` or a JSON media type. This discriminator lets
+/// form-driven endpoints answer a browser with a 303 while keeping the JSON
+/// contract for programmatic clients.
 fn wants_html(headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::ACCEPT)
@@ -271,11 +208,9 @@ fn wants_html(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// 303 back to the zero-JS management page.
-///
-/// The Location must be an absolute ``{reader_url}/manage.html`` URL: the
-/// page is served by the reader, a different origin from the API, so a
-/// relative path would 404 in the browser.
+/// 303 back to the zero-JS management page. The Location must be an absolute
+/// ``{reader_url}/manage.html`` URL: the reader is a different origin from
+/// the API, so a relative path would 404 in the browser.
 fn manage_redirect(settings: &Settings) -> Response {
     (
         StatusCode::SEE_OTHER,
@@ -287,11 +222,10 @@ fn manage_redirect(settings: &Settings) -> Response {
         .into_response()
 }
 
-/// 303 to the page that reports on a queued ingestion.
-///
-/// Absolute for the same reason as [`manage_redirect`], and a redirect rather
-/// than the page itself because the upload was a POST: answering it with the
-/// page directly would make a refresh re-send the file.
+/// 303 to the page that reports on a queued ingestion. Absolute for the
+/// same reason as [`manage_redirect`], and a redirect rather than the page
+/// itself because answering a POST with the page directly would make a
+/// refresh re-send the file.
 fn ingest_job_redirect(settings: &Settings, id: i64) -> Response {
     (
         StatusCode::SEE_OTHER,
@@ -303,13 +237,10 @@ fn ingest_job_redirect(settings: &Settings, id: i64) -> Response {
         .into_response()
 }
 
-/// The page a queued ingestion reports its progress on.
-///
-/// It carries a `<meta http-equiv="refresh">` while the job is still open,
-/// which is how a zero-JavaScript page polls: the constraint that every page
-/// works without JavaScript rules out the usual spinner, and a status page that
-/// reloads itself needs no scripting at all. Once the job is terminal the tag
-/// is dropped, so a finished page stops asking to be reloaded.
+/// The page a queued ingestion reports its progress on. It carries a
+/// `<meta http-equiv="refresh">` while the job is still open — the
+/// zero-JavaScript polling mechanism — and drops the tag once the job is
+/// terminal.
 fn render_ingest_job(settings: &Settings, job: &IngestJob) -> Response {
     let manage = format!("{}/manage.html", settings.reader_url);
     let open = !matches!(job.status.as_str(), "done" | "failed" | "abandoned");
@@ -341,9 +272,8 @@ fn render_ingest_job(settings: &Settings, job: &IngestJob) -> Response {
         ),
         _ => {
             let mut body = format!("<p>{}</p>", crate::sitegen::html_escape(&job.message));
-            // A duplicate fails with the slug of the item already stored, which
-            // is the one part of the inline 409 worth keeping now that the check
-            // happens on the background rather than in the request.
+            // A duplicate fails with the slug of the item already stored, so
+            // the status page can link to it.
             if !job.result_slug.is_empty() {
                 body.push_str(&format!(
                     "\n<p>It is already published as \
@@ -386,12 +316,10 @@ fn render_ingest_job(settings: &Settings, job: &IngestJob) -> Response {
         .into_response()
 }
 
-/// The replacement a duplicate page offers.
-///
-/// A browser will not repopulate a `<input type="file">`, so the page cannot
-/// simply re-send the upload it just rejected. The bytes are therefore held
-/// briefly by [`UploadStash`] under `key`, and the form posts that key to the
-/// stored item's own replace endpoint, which hands them back.
+/// The replacement a duplicate page offers. A browser will not repopulate a
+/// `<input type="file">`, so the rejected upload's bytes are held briefly by
+/// [`UploadStash`] under `key`, and the form posts that key to the stored
+/// item's own replace endpoint, which hands them back.
 struct ReplaceOffer {
     /// The stored item's replace endpoint, relative so that the form posts to
     /// whatever origin served the page (the reader's `/api/` proxy in a
@@ -403,8 +331,7 @@ struct ReplaceOffer {
     field: &'static str,
     value: String,
     /// A second hidden field, for the kinds whose identity cannot travel in
-    /// the stash: the web replace endpoint binds the confirmation to the
-    /// stored row with its `created_at`, which a reused slug cannot prove.
+    /// the stash (the web replace endpoint posts it alongside the URL).
     extra: Option<(&'static str, String)>,
 }
 
@@ -424,22 +351,13 @@ fn status_label(status: StatusCode) -> &'static str {
     }
 }
 
-/// A themed, zero-JS HTML error page for a failed form submission.
-///
-/// The management page posts plain HTML forms, so a failure would otherwise
-/// land the user on a raw JSON blob. This reuses the generated book's
-/// stylesheet and page chrome (``#menu-bar`` / ``#content``, already styled by
-/// ``theme/style.css``) so the page matches the site, and links back to
-/// ``manage.html`` — plus, for a duplicate, to the item that is already stored.
-///
-/// A duplicate can also carry a [`ReplaceOffer`], which turns the page into the
-/// one action that was impossible from a plain form: overwriting the stored
-/// item with the upload that was just rejected.
-///
+/// A themed, zero-JS HTML error page for a failed form submission, reusing
+/// the generated book's stylesheet and page chrome so it matches the site.
+/// Links back to ``manage.html`` — plus, for a duplicate, to the item that is
+/// already stored and (via a [`ReplaceOffer`]) to overwriting it.
 /// The stylesheet href is absolute (``{reader_url}/theme/style.css``) because
-/// this page is served from the API origin, not from the book root. Rendering
-/// is self-contained on purpose: an error response must not involve the site
-/// generator or touch the committed book tree.
+/// this page is served from the API origin. Rendering is self-contained: an
+/// error response must not involve the site generator or touch the book tree.
 fn html_error(
     settings: &Settings,
     status: StatusCode,
@@ -516,11 +434,9 @@ ingested again, so it may land on a different address.</p>",
         .into_response()
 }
 
-/// Stash a rejected upload and describe how the duplicate page can replace the
-/// stored item with it.
-///
-/// `None` when the upload is larger than the whole stash, in which case the
-/// page offers no replacement rather than one that could not work.
+/// Stash a rejected upload and describe how the duplicate page can replace
+/// the stored item with it. `None` when the upload is larger than the whole
+/// stash — then the page offers no replacement.
 fn offer_replace(
     stash: &UploadStash,
     bytes: &[u8],
@@ -541,12 +457,9 @@ fn offer_replace(
     })
 }
 
-/// The error answer for a form-capable request.
-///
-/// Programmatic clients (curl, the bot) keep the documented JSON ``detail``
-/// body and status code byte for byte; a browser that submitted a management
-/// form (``Accept`` contains ``text/html``) gets the themed HTML page instead,
-/// which is what makes an ingestion failure visible in the management UI.
+/// The error answer for a form-capable request: programmatic clients keep
+/// the documented JSON ``detail`` body; a browser that submitted a
+/// management form gets the themed HTML page instead.
 fn request_error(
     headers: &HeaderMap,
     settings: &Settings,
@@ -572,17 +485,10 @@ fn request_internal_error(headers: &HeaderMap, settings: &Settings) -> Response 
     )
 }
 
-// --- Request body parsing -------------------------------------------------------
-
-/// Read a ``title`` field from a JSON or form-encoded request body.
-///
-/// The zero-JS management page can only submit plain HTML forms (browsers
-/// send ``application/x-www-form-urlencoded`` and no custom headers), while
-/// REST clients keep using JSON; both encodings are accepted.
-///
-/// ``Err(response)`` carries the documented 400 (or 500 for a JSON body that
-/// is valid but not an object, which the Python original also 500s on), in the
-/// representation the caller asked for.
+/// Read a ``title`` field from a JSON or form-encoded request body (the
+/// zero-JS management page posts plain forms; REST clients post JSON).
+/// ``Err(response)`` carries the documented 400 — or 500 for a JSON body that
+/// is valid but not an object — in the representation the caller asked for.
 fn title_from_request(
     content_type: &str,
     body: &[u8],
@@ -601,7 +507,7 @@ fn title_from_request(
         })?;
         let value = match &payload {
             serde_json::Value::Object(map) => map.get("title"),
-            // Python: `payload.get` on a non-dict raises AttributeError -> 500.
+            // A JSON body that is valid but not an object -> 500.
             _ => return Err(request_internal_error(headers, settings)),
         };
         let Some(value) = value else {
@@ -619,8 +525,7 @@ fn title_from_request(
             )),
         }
     } else {
-        // Form path: FormData values are always strings; a missing field (or
-        // an unparseable body) yields the empty title -> "must not be empty".
+        // A missing field (or unparseable body) yields the empty title.
         let pairs = crate::web_fetch::parse_urlencoded_form(body);
         let value = pairs
             .iter()
@@ -631,10 +536,9 @@ fn title_from_request(
     }
 }
 
-/// Validate an article URL the way the pydantic ``WebRequest`` model does:
-/// non-empty, absolute http(s) URL with a network location.
+/// Validate an article URL: non-empty, absolute http(s) URL with a network
+/// location.
 fn validate_article_url(value: &str) -> Result<String, ()> {
-    // Field(min_length=1).
     if value.is_empty() {
         return Err(());
     }
@@ -648,11 +552,8 @@ fn validate_article_url(value: &str) -> Result<String, ()> {
     Ok(value.to_string())
 }
 
-/// Read the article URL from a JSON or form-encoded request body.
-///
-/// The zero-JS management page submits a plain form with a ``url`` field;
-/// REST clients keep sending JSON. Both encodings go through the same
-/// validator, so a non-http(s) URL still fails with 422.
+/// Read the article URL from a JSON or form-encoded request body; both
+/// encodings go through the same validator (non-http(s) fails with 422).
 fn url_from_request(
     content_type: &str,
     body: &[u8],
@@ -732,20 +633,16 @@ fn form_field(body: &[u8], name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Report a failed replacement.
-///
-/// A replacement ingests the new copy first and removes the stored item only
-/// when the replacement commits, so a failure here changes nothing. The
-/// status follows the underlying cause, and the message says the stored item
-/// is untouched: a status code cannot convey that, and it is the part a
-/// caller cannot infer. Being blunt here is the point.
+/// Report a failed replacement. A replacement ingests the new copy first and
+/// removes the stored item only when it commits, so a failure here changes
+/// nothing; the message says so bluntly, since a status code cannot convey
+/// that.
 fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineError) -> Response {
     let status = match exc {
         PipelineError::Paper(_) | PipelineError::Document(_) | PipelineError::Web(_) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
-        // The target is gone or belongs to another item now: the confirmation
-        // is stale, and the caller should reload rather than retry.
+        // The confirmation is stale: the caller should reload, not retry.
         PipelineError::StaleReplacement => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -757,8 +654,6 @@ fn replacement_failed(headers: &HeaderMap, settings: &Settings, exc: &PipelineEr
         None,
     )
 }
-
-// --- multipart parsing ----------------------------------------------------------
 
 /// Extract the boundary parameter from a ``multipart/form-data`` content type.
 fn boundary_from_content_type(content_type: &str) -> Option<String> {
@@ -801,35 +696,28 @@ fn header_value<'a>(part: &'a MultipartPart, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// Parse a ``multipart/form-data`` body into its parts.
-///
-/// Hand-rolled (instead of the axum extractor) so every failure surfaces as
-/// the documented 422 and the whole body is read before the size check,
-/// exactly like the Python original. Returns ``None`` when the body is not
-/// well-formed multipart.
+/// Parse a ``multipart/form-data`` body into its parts. Hand-rolled (instead
+/// of the axum extractor) so every failure surfaces as the documented 422.
+/// ``None`` when the body is not well-formed multipart.
 fn parse_multipart(content_type: &str, body: &[u8]) -> Option<Vec<MultipartPart>> {
     let boundary = boundary_from_content_type(content_type)?;
     let delim = format!("--{boundary}").into_bytes();
     let mut parts = Vec::new();
     let mut rest = body;
     loop {
-        // Locate the next boundary delimiter.
         let start = find_subslice(rest, &delim)?;
         let mut after = &rest[start + delim.len()..];
         // A closing delimiter ("--boundary--") ends the body.
         if after.starts_with(b"--") {
             return Some(parts);
         }
-        // Skip the CRLF after the boundary.
         if after.starts_with(b"\r\n") {
             after = &after[2..];
         } else if after.is_empty() {
             return None;
         }
-        // The part runs until the next boundary delimiter.
         let end = find_subslice(after, &delim)?;
         let mut part = &after[..end];
-        // Strip the CRLF that precedes the delimiter.
         if part.ends_with(b"\r\n") {
             part = &part[..part.len() - 2];
         }
@@ -861,16 +749,15 @@ fn split_line_name_value(line: &[u8]) -> Option<(&str, &str)> {
 }
 
 /// Extract the ``file`` upload (content bytes) from a multipart body.
-///
 /// ``None`` when the body is not multipart or carries no ``file`` field —
-/// the caller answers 422, like FastAPI's missing-``UploadFile`` contract.
+/// the caller answers 422.
 fn multipart_upload(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
     multipart_upload_named(content_type, body).map(|(_, data)| data)
 }
 
 /// Like [`multipart_upload`], but also returns the uploaded file name from
-/// the part's ``Content-Disposition``. Documents need it for the extension
-/// (routing and the format allowlist); the name is never used as a path.
+/// the part's ``Content-Disposition`` (documents need it for routing and the
+/// format allowlist; the name is never used as a path).
 fn multipart_upload_named(content_type: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
     let parts = parse_multipart(content_type, body)?;
     for part in &parts {
@@ -894,8 +781,6 @@ fn multipart_upload_named(content_type: &str, body: &[u8]) -> Option<(String, Ve
     None
 }
 
-// --- Application state ----------------------------------------------------------
-
 #[derive(Clone)]
 struct AppState {
     settings: Settings,
@@ -907,7 +792,7 @@ struct AppState {
 }
 
 /// The built application: router plus the handles the startup sequence and
-/// the tests need (mirrors FastAPI's ``app.state``).
+/// the tests need.
 pub struct Api {
     pub router: Router,
     pub pipeline: Arc<Pipeline>,
@@ -917,13 +802,10 @@ pub struct Api {
     pub settings: Settings,
 }
 
-/// Build the application around a fresh Pipeline.
-///
-/// ``web_fetcher`` and ``converter`` exist for tests; production code passes
-/// ``None`` for both and gets the real HTTP fetcher and a real converter
-/// client (over ``Settings.converter_url``). The caller runs
-/// [`Pipeline::ensure_initial_book`] once at startup (the FastAPI lifespan
-/// hook equivalent) before serving.
+/// Build the application around a fresh Pipeline. ``web_fetcher`` and
+/// ``converter`` exist for tests; production passes ``None`` for both. The
+/// caller runs [`Pipeline::ensure_initial_book`] once at startup before
+/// serving.
 pub fn create_app(
     settings: Settings,
     web_fetcher: Option<Arc<dyn WebFetcher>>,
@@ -934,7 +816,7 @@ pub fn create_app(
     // The journal's phase is read before the coordinator recovers: a
     // rollback intent changes what a retained publication marker means —
     // the files are retracted to the previous generation instead of the
-    // interrupted swap being finished (audit F18).
+    // interrupted swap being finished.
     let journal_phase = match db.publication_phase() {
         Ok(phase) => phase,
         Err(exc) => {
@@ -942,11 +824,9 @@ pub fn create_app(
             None
         }
     };
-    // BookCoordinator::new also wipes stale work dirs (spec: restart drops work).
     let coordinator = BookCoordinator::new_with_journal(&settings, journal_phase.as_deref())?;
     // A publication the previous process left between the database and the
-    // files is reconciled here — before any write is accepted (the initial
-    // book build and the worker both come later).
+    // files is reconciled here — before any write is accepted.
     reconcile_publication(&db, &coordinator);
     let converter = converter.unwrap_or_else(|| Arc::new(ConverterClient::new(&settings)));
     let pipeline = match web_fetcher {
@@ -980,8 +860,7 @@ pub fn create_app(
         queue: Arc::clone(&queue),
     };
 
-    // No body limit anywhere: every endpoint reads the whole body first and
-    // applies its own documented size contract (upload: 413 over the limit).
+    // No body limit: every endpoint applies its own documented size contract.
     let router = Router::new()
         .route("/api/papers", get(list_papers))
         .route("/api/papers/upload", post(upload_paper))
@@ -1033,8 +912,6 @@ pub enum StartupError {
     Pipeline(#[from] PipelineError),
 }
 
-// --- Handlers -------------------------------------------------------------------
-
 async fn list_papers(State(state): State<AppState>) -> Response {
     let db = state.db;
     let rows = tokio::task::spawn_blocking(move || db.list_papers_with_summary()).await;
@@ -1062,11 +939,8 @@ async fn get_paper(State(state): State<AppState>, Path(slug): Path<String>) -> R
     }
 }
 
-/// ``GET /api/ingest/jobs/{id}`` — the page a queued upload reports on.
-///
-/// The upload's 303 sends the browser here, and the page reloads itself until
-/// the job reaches a terminal status. That reload is the whole of the polling:
-/// it needs no JavaScript, which the zero-JS constraint otherwise rules out.
+/// ``GET /api/ingest/jobs/{id}`` — the page a queued upload reports on; it
+/// reloads itself (zero-JS polling) until the job reaches a terminal status.
 async fn ingest_job_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1095,7 +969,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         .unwrap_or("")
         .to_string();
     let Some(data) = multipart_upload(&content_type, &body) else {
-        // FastAPI's missing-UploadFile contract.
+        // Missing file -> 422.
         return request_error(
             &headers,
             &state.settings,
@@ -1114,10 +988,8 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
             None,
         );
     }
-    // The paper pipeline takes PDFs only, and the management form's `accept`
-    // attribute is advisory (a browser lets the user pick any file). Checking
-    // the magic bytes enforces it for every client without rejecting a real
-    // PDF that happens to carry an odd or missing extension.
+    // The management form's `accept` attribute is advisory, so the magic
+    // bytes enforce "PDFs only" for every client.
     if !data.starts_with(b"%PDF-") {
         return request_error(
             &headers,
@@ -1128,21 +1000,16 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         );
     }
 
-    // A browser cannot wait this out: with the AI passes on, publishing takes
-    // minutes, and the reader stops waiting well before that. The form is
-    // therefore answered at once and the work handed to the background worker,
-    // which reports on a page the browser can leave and return to. Programmatic
-    // clients keep the inline answer, duplicate cases included, because they
-    // want the typed outcome and the bot branches on it.
+    // A browser cannot wait out a multi-minute publish: the form is answered
+    // at once and the work handed to the background worker. Programmatic
+    // clients keep the inline answer — the bot branches on the typed outcome.
     if wants_html(&headers) {
-        // A re-upload of bytes already stored is the one failure worth keeping
-        // inline: the digest is known before any work starts, so the duplicate
-        // page with its replace offer can still be answered here rather than
-        // after a wait the user has already been told to leave.
+        // A byte-identical re-upload is answered inline: the digest is known
+        // before any work starts, so the duplicate page with its replace offer
+        // comes back at once.
         if let Ok(Some(slug)) = state.db.find_digest(DigestKind::Paper, &digest_hex(&data)) {
-            // The offer binds the confirmation to the stored row's identity,
-            // so the record is fetched here; if it is already gone the item
-            // is not replaceable and the upload proceeds as a fresh one.
+            // If the stored record is already gone the item is not
+            // replaceable and the upload proceeds as a fresh one.
             let record_id = state.db.get_paper(&slug).ok().flatten().map(|row| row.id);
             if let Some(record_id) = record_id {
                 let detail = format!("an identical PDF is already stored as {slug}");
@@ -1166,14 +1033,13 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
         }
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
             Ok(id) => match state.queue.store(id, data.to_vec()) {
-                // The bytes are held, so the job may now become claimable.
-                // Until this flip the worker cannot see it: a job is never
-                // claimed before its bytes exist.
+                // The bytes are held, so the job may now become claimable;
+                // until this flip the worker cannot see it.
                 Ok(()) => match state.db.mark_ingest_job_queued(id) {
                     Ok(()) => ingest_job_redirect(&state.settings, id),
                     Err(exc) => {
-                        // The job can never be claimed: close it out and
-                        // release the bytes so nothing is stranded.
+                        // Close the job out and release the bytes so
+                        // nothing is stranded.
                         let _ = state.db.finish_ingest_job(
                             id,
                             "failed",
@@ -1186,9 +1052,8 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
                         request_internal_error(&headers, &state.settings)
                     }
                 },
-                // The queue is full: close the row out before answering, so
-                // no worker later claims a job whose bytes were never stored
-                // and records a misleading "lost upload" failure for it.
+                // Queue full: close the row out before answering, so no
+                // worker later claims a job whose bytes were never stored.
                 Err(_) => {
                     let _ = state.db.finish_ingest_job(
                         id,
@@ -1215,8 +1080,7 @@ async fn upload_paper(State(state): State<AppState>, headers: HeaderMap, body: B
 
     let pipeline = state.pipeline;
     // The upload is handed back rather than dropped: a duplicate answer needs
-    // its bytes to stash for a possible replacement, and copying a PDF just to
-    // keep it around would be wasteful.
+    // its bytes to stash for a possible replacement.
     let (outcome, data) = match tokio::task::spawn_blocking(move || {
         let outcome = pipeline.process_paper(&data);
         (outcome, data)
@@ -1429,12 +1293,10 @@ async fn form_delete_paper(
 }
 
 /// Replace a stored paper with an upload that was rejected as a duplicate.
-///
-/// The bytes come back out of the stash rather than the request, because the
-/// page offering this button cannot resend the file. The replacement is
-/// ingested before the stored item is removed, so a failure afterwards is
-/// reported as what it is — with the library unchanged — rather than passing
-/// for an ordinary rejected upload.
+/// The bytes come back out of the stash rather than the request (the page
+/// offering this button cannot resend the file). The replacement is ingested
+/// before the stored item is removed, so a failure leaves the library
+/// unchanged.
 async fn form_replace_paper(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -1459,8 +1321,8 @@ async fn form_replace_paper(
             None,
         );
     };
-    // The confirmation must name the item it was offered for: the URL and the
-    // stash are one confirmation, and a mismatch means the page is stale.
+    // The URL and the stash are one confirmation; a mismatch means the page
+    // is stale.
     if stashed.slug != slug {
         return request_error(
             &headers,
@@ -1470,24 +1332,20 @@ async fn form_replace_paper(
             None,
         );
     }
-    // The target travels with the bytes, bound to the stored row's identity:
-    // the pipeline re-checks it under the write lock, so a confirmation left
-    // open across a delete-and-slug-reuse cannot overwrite the newer item.
+    // The target travels with the bytes, bound to the stored row's identity;
+    // the pipeline re-checks it under the write lock.
     let target = ReplaceTarget {
         slug,
         id: stashed.record_id,
     };
-    // A replacement runs the whole pipeline over the new bytes, which with the
-    // AI passes on takes minutes: the same wait the upload form was made
-    // asynchronous to avoid, and the user who clicked *Replace* is no less
-    // willing to wait for an answer than the one who filled in the form. So the
-    // browser is answered at once and pointed at the job page, exactly as an
-    // upload is. Programmatic clients keep the inline answer.
+    // A replacement runs the whole pipeline, so the browser is answered at
+    // once and pointed at the job page, exactly as an upload is. Programmatic
+    // clients keep the inline answer.
     if wants_html(&headers) {
         return match state.db.insert_ingest_job(KIND_PAPER, &utc_now_iso()) {
             Ok(id) => match state.queue.store_replacing(id, stashed.bytes, target) {
-                // The bytes are held, so the job may now become claimable;
-                // see the upload path for why the flip comes second.
+                // See the upload path for why the claimable flip comes
+                // second.
                 Ok(()) => match state.db.mark_ingest_job_queued(id) {
                     Ok(()) => ingest_job_redirect(&state.settings, id),
                     Err(exc) => {
@@ -1503,11 +1361,10 @@ async fn form_replace_paper(
                         request_internal_error(&headers, &state.settings)
                     }
                 },
-                // The stashed bytes went with the request, so a full queue costs
-                // the user a re-upload rather than the stored item: nothing has
-                // been deleted yet, and the duplicate page is waiting for them.
-                // The job row is closed out so no worker later claims a job
-                // whose bytes were never stored.
+                // A full queue costs the user a re-upload rather than the
+                // stored item (nothing has been deleted yet). Close the job
+                // row out so no worker claims a job whose bytes were never
+                // stored.
                 Err(_) => {
                     let _ = state.db.finish_ingest_job(
                         id,
@@ -1552,8 +1409,6 @@ async fn form_replace_paper(
     }
 }
 
-// --- Document handlers ----------------------------------------------------------------
-
 async fn list_documents(State(state): State<AppState>) -> Response {
     let db = state.db;
     let rows = tokio::task::spawn_blocking(move || db.list_documents()).await;
@@ -1577,7 +1432,7 @@ async fn upload_document(
         .unwrap_or("")
         .to_string();
     let Some((filename, data)) = multipart_upload_named(&content_type, &body) else {
-        // FastAPI's missing-UploadFile contract.
+        // Missing file -> 422.
         return request_error(
             &headers,
             &state.settings,
@@ -1599,7 +1454,7 @@ async fn upload_document(
 
     let pipeline = state.pipeline;
     // Handed back rather than dropped, as for a paper upload: a duplicate
-    // answer needs the bytes and the name to offer a replacement.
+    // answer needs the bytes and the name.
     let (outcome, filename, data) = match tokio::task::spawn_blocking(move || {
         let outcome = pipeline.process_document(&filename, &data);
         (outcome, filename, data)
@@ -1647,9 +1502,7 @@ async fn upload_document(
                 },
             )
         }
-        // The pipeline's document errors carry their HTTP semantics
-        // (DocumentError): bad upload 400, unsupported format 415, size
-        // limit 413, failed conversion 422, sidecar problems 502.
+        // Document errors carry their HTTP semantics (see `DocumentError`).
         Err(PipelineError::Document(err)) => match err {
             DocumentError::BadUpload(message) => request_error(
                 &headers,
@@ -1853,8 +1706,8 @@ async fn form_replace_document(
             None,
         );
     };
-    // The confirmation must name the item it was offered for: the URL and the
-    // stash are one confirmation, and a mismatch means the page is stale.
+    // The URL and the stash are one confirmation; a mismatch means the page
+    // is stale.
     if stashed.slug != slug {
         return request_error(
             &headers,
@@ -2104,11 +1957,9 @@ async fn form_delete_web(
     }
 }
 
-/// Replace a stored web article by fetching its URL again.
-///
-/// Unlike an upload this needs no stash: the form posts the URL back, so the
-/// bytes were never the problem. See [`form_replace_paper`] for the failure
-/// semantics.
+/// Replace a stored web article by fetching its URL again. Unlike an upload
+/// this needs no stash: the form posts the URL back. See
+/// [`form_replace_paper`] for the failure semantics.
 async fn form_replace_web(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -2124,10 +1975,8 @@ async fn form_replace_web(
             None,
         );
     };
-    // The web replace has no stash to carry the target's identity, so the
-    // duplicate page posts it as a hidden field: the confirmation is bound to
-    // the stored row it was offered for, and a slug reused by a different
-    // article in the meantime is rejected instead of overwritten.
+    // No stash carries the target's identity here, so the duplicate page
+    // posts it as a hidden field.
     let Some(target_id) = form_field(&body, "target_id") else {
         return request_error(
             &headers,
@@ -2193,8 +2042,6 @@ async fn system_status(State(state): State<AppState>) -> Response {
     )
 }
 
-// --- AI switches ----------------------------------------------------------------
-
 #[derive(Serialize)]
 struct AiPassResponse {
     /// The key a client posts back to switch this pass.
@@ -2237,10 +2084,9 @@ fn ai_status_response(panel: &AiPanel) -> AiStatusResponse {
 }
 
 /// `GET /api/system/ai` — the LLM passes and whether the endpoint answers.
-///
-/// `reachable` is probed, not assumed: an endpoint that cannot be reached is
-/// indistinguishable from a missing summary at ingestion time, because every
-/// LLM failure is fail-soft.
+/// `reachable` is probed, not assumed: LLM failures are fail-soft, so an
+/// unreachable endpoint is otherwise indistinguishable from a missing
+/// summary.
 async fn get_ai(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let pipeline = state.pipeline;
     let panel = tokio::task::spawn_blocking(move || pipeline.ai().panel()).await;
@@ -2250,11 +2096,8 @@ async fn get_ai(State(state): State<AppState>, headers: HeaderMap) -> Response {
     json(StatusCode::OK, ai_status_response(&panel))
 }
 
-/// Read the requested switches out of a request body.
-///
-/// The management page posts a form; API clients post JSON. A pass absent from
-/// the body is left alone, so a client can change one switch without restating
-/// the others.
+/// Read the requested switches out of a request body (form or JSON). A pass
+/// absent from the body is left alone.
 fn ai_updates_from_request(
     content_type: &str,
     body: &[u8],
@@ -2282,7 +2125,7 @@ fn ai_updates_from_request(
         };
         let mut updates = Vec::new();
         for (key, value) in map {
-            // Unknown keys are ignored: a client may post a superset.
+            // Unknown keys are ignored.
             let Some(pass) = AiPass::from_key(&key) else {
                 continue;
             };
@@ -2304,9 +2147,9 @@ fn ai_updates_from_request(
         let pairs = crate::web_fetch::parse_urlencoded_form(body);
         let mut updates = Vec::new();
         for pass in AiPass::ALL {
-            // Last value wins. The page posts a hidden "off" for every pass and,
-            // when a box is ticked, the checkbox's "on" after it; browsers omit
-            // unchecked checkboxes, so an unticked pass posts only "off".
+            // Last value wins: the page posts a hidden "off" per pass plus
+            // the checkbox's "on" when ticked (browsers omit unchecked
+            // checkboxes).
             let Some((_, value)) = pairs.iter().rev().find(|(key, _)| key == pass.as_str()) else {
                 continue;
             };
@@ -2335,8 +2178,7 @@ async fn post_ai(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
                 .set(*pass, *enabled)
                 .map_err(|exc| format!("could not store {pass:?}: {exc}"))?;
         }
-        // Reachability may have changed while the switches were off; measure
-        // again so the rebuilt page is not drawn from a stale probe.
+        // Measure again so the rebuilt page is not drawn from a stale probe.
         pipeline.ai().invalidate_probe();
         pipeline
             .rebuild_for_settings("AI settings changed")
@@ -2363,16 +2205,13 @@ async fn post_ai(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 }
 
 /// ``POST /api/system/ai/recheck`` — measure the endpoint again and rebuild.
-///
-/// The management page is built rather than live: its AI section is drawn when
-/// the book is built, so it can go on reporting a model as unreachable long
-/// after the model answers again. This is the button that brings it back in
-/// line without touching any switch, and it exists for that reason rather than
-/// as a second way to save settings.
+/// The management page is built rather than live, so its AI section can go on
+/// reporting a model as unreachable long after it answers again; this brings
+/// it back in line without touching any switch.
 async fn post_ai_recheck(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let pipeline = Arc::clone(&state.pipeline);
     let result = tokio::task::spawn_blocking(move || {
-        // Drop any recorded answer so the rebuild measures rather than reuses.
+        // Drop the cached probe so the rebuild measures again.
         pipeline.ai().invalidate_probe();
         pipeline
             .rebuild_for_settings("AI reachability re-checked")

@@ -1,13 +1,8 @@
-//! Tests for PDF extraction and paper Markdown rendering.
-//!
-//! Port of `backend/tests/test_pdf_extract.py`. A minimal valid PDF is built
-//! by hand (with a correct xref table) so the tests are hermetic — no fixture
-//! files and no external lookups.
-//!
-//! One Python test has no Rust counterpart: `extract_markdown` degrading when
-//! the converter raises. The Rust pipeline converts with pdfmd in-process; a
-//! document pdfmd cannot convert fails at `PdfDoc::open` (the upload is
-//! rejected), and a page without a text layer contributes no text.
+//! Tests for PDF extraction and paper Markdown rendering. A minimal valid
+//! PDF is built by hand (with a correct xref table) so the tests are hermetic
+//! — no fixture files and no external lookups. A document pdfmd cannot
+//! convert fails at `PdfDoc::open` (the upload is rejected), and a page
+//! without a text layer contributes no text.
 
 mod common;
 
@@ -24,8 +19,6 @@ fn sample_pdf() -> Vec<u8> {
         Some("A. Singh, B. Lee"),
     )
 }
-
-// --- TestExtract ------------------------------------------------------------------------------------
 
 #[test]
 fn extract_text_joins_lines() {
@@ -106,16 +99,12 @@ fn title_falls_back_to_first_line() {
     assert_eq!(meta.doi, "");
 }
 
-// --- TestSlugify ------------------------------------------------------------------------------------------
-
 #[test]
 fn slugify_strips_and_collapses() {
     assert_eq!(slugify("Hello,  World! — Again"), "hello-world-again");
     assert_eq!(slugify("!!!"), "paper");
     assert!(slugify(&"x".repeat(120)).chars().count() <= 60);
 }
-
-// --- TestMarkdown ------------------------------------------------------------------------------------------
 
 #[test]
 fn build_paper_markdown_structure() {

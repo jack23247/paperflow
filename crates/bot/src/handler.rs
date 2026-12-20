@@ -1,9 +1,7 @@
 //! Update dispatch and the document flows (PDF papers, office documents).
-//!
-//! Port of `bot.main.handle_update` / `bot.main.process_document`, extended
-//! with the Pipeline C document routing: `.pdf` goes to the paper endpoint,
-//! `.docx/.pptx/.xlsx/.epub/.md/.txt` to the document endpoint (the same
-//! allowlist the backend enforces), anything else is refused.
+//! `.pdf` goes to the paper endpoint, `.docx/.pptx/.xlsx/.epub/.md/.txt` to
+//! the document endpoint (the same allowlist the backend enforces); anything
+//! else is refused.
 
 use serde_json::Value;
 
@@ -42,11 +40,8 @@ fn callback_sender(callback: &Value) -> Option<&Value> {
     callback.get("from").filter(|v| v.is_object())
 }
 
-/// Handle an inline-keyboard press on an AI panel.
-///
-/// The allowlist applies here too: a button is only as trustworthy as the
-/// message carrying it, and a forwarded panel must not become a control surface
-/// for someone who is not allowed to talk to the bot.
+/// Handle an inline-keyboard press on an AI panel; the allowlist applies
+/// here too, so a forwarded panel is not a control surface for outsiders.
 async fn handle_callback(
     settings: &BotSettings,
     api: &TelegramApi,
@@ -69,7 +64,7 @@ async fn handle_callback(
 }
 
 /// Document extensions routed to `POST /api/documents/upload` (the backend's
-/// Pipeline C allowlist, minus PDFs which belong to the paper pipeline).
+/// allowlist, minus PDFs, which belong to the paper pipeline).
 const DOCUMENT_EXTENSIONS: [&str; 6] = ["docx", "pptx", "xlsx", "epub", "md", "txt"];
 
 /// The lowercased extension of `filename` without the dot, or `None`.
@@ -95,9 +90,9 @@ enum Route {
 }
 
 fn route_for(mime_type: Option<&str>, file_name: Option<&str>) -> Route {
-    // The extension drives routing (the backend routes on it too, and
-    // Telegram MIME types for office formats are inconsistent). PDFs keep
-    // the Python-era MIME fallback for filename-less messages.
+    // The extension drives routing: Telegram MIME types for office formats
+    // are inconsistent. The MIME check is a fallback for filename-less PDF
+    // messages.
     if let Some(ext) = file_name.and_then(extension_of) {
         if ext == "pdf" {
             return Route::Paper;
@@ -150,7 +145,7 @@ pub async fn process_document(
     }
 }
 
-/// The PDF paper flow (unchanged behaviour): ack, fetch, upload, reply.
+/// The PDF paper flow: ack, fetch, upload, reply.
 async fn process_paper(
     settings: &BotSettings,
     api: &TelegramApi,
@@ -203,11 +198,9 @@ async fn process_paper(
     Ok(())
 }
 
-/// The office-document flow (Pipeline C): ack, fetch, upload to the document
-/// endpoint, reply. A byte-identical re-upload is rejected with 409 (the
-/// backend keys documents on the digest of the uploaded bytes); a re-upload of
-/// *different* bytes still succeeds with a suffixed slug, so only 201 and 409
-/// have dedicated replies.
+/// The office-document flow: ack, fetch, upload to the document endpoint,
+/// reply. Byte-identical re-uploads are rejected with 409; a re-upload of
+/// *different* bytes succeeds with a suffixed slug.
 async fn process_office_document(
     settings: &BotSettings,
     api: &TelegramApi,

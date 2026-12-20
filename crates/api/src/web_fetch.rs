@@ -1,15 +1,10 @@
-//! Web article fetching and HTML-to-Markdown conversion (port of
-//! `backend/web_fetch.py`).
-//!
-//! HTTP goes through a blocking [`reqwest::Client`] with an explicit timeout
-//! (the pipeline runs the fetch on a blocking task, mirroring the Python
-//! `httpx.Client` usage). The HTML-to-Markdown step tokenizes with
-//! `html5ever` (the same lenient, non-tree-building token stream the Python
-//! `html.parser` produced): the extracted article body is the page content
-//! itself, so unlike papers no LLM summarization is applied to web articles.
-//! Region selection prefers `<article>`, then `<main>`, then the whole
-//! document, and content inside `<script>`, `<nav>` and other non-content
-//! tags is dropped. All timestamps are normalized to ISO-8601 UTC.
+//! Web article fetching and HTML-to-Markdown conversion. HTTP goes through
+//! a blocking [`reqwest::Client`] with an explicit timeout (the pipeline runs
+//! it on a blocking task). The extracted article body is the page content
+//! itself, so — unlike papers — no LLM summarization is applied to web
+//! articles. Region selection prefers `<article>`, then `<main>`, then the
+//! whole document; content inside `<script>`, `<nav>` and other non-content
+//! tags is dropped. Timestamps are normalized to ISO-8601 UTC.
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -35,14 +30,10 @@ const BLOCK_TAGS: [&str; 17] = [
 ];
 const HEADING_KINDS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
 
-// --- one-pass HTML to Markdown conversion -------------------------------------
-
-/// One-pass HTML to Markdown conversion with article-region selection.
-///
-/// Every block of text is recorded with the region it belongs to (the
-/// enclosing `<article>`, else `<main>`, else the body). Non-content subtrees
-/// (scripts, navigation, ...) are dropped entirely, links become
-/// `[text](href)`, and the page title is taken from `<title>`.
+/// One-pass HTML to Markdown conversion with article-region selection: every
+/// block of text is recorded with the region it belongs to (the enclosing
+/// `<article>`, else `<main>`, else the body); non-content subtrees are
+/// dropped entirely and the page title comes from `<title>`.
 #[derive(Default)]
 struct BuilderState {
     /// (region, kind, text) of every finished block, in document order.
@@ -232,8 +223,7 @@ impl TokenSink for BuilderSink {
                 }
             }
             Token::CharacterTokens(text) => state.handle_data(&text),
-            // Doctype, comments, parse errors and null characters carry no
-            // article content (Python's html.parser ignored them too).
+            // Doctype, comments and parse errors carry no article content.
             _ => {}
         }
         TokenSinkResult::Continue
@@ -278,9 +268,8 @@ fn render_block(kind: &str, text: &str) -> String {
     }
 }
 
-/// Convert a raw HTML document into `(title, markdown_body)`.
-///
-/// `markdown_body` is empty when the document carries no usable text.
+/// Convert a raw HTML document into `(title, markdown_body)`; the body is
+/// empty when the document carries no usable text.
 pub fn html_to_markdown(html: &str) -> (String, String) {
     let sink = BuilderSink {
         state: RefCell::new(BuilderState::default()),
@@ -330,8 +319,8 @@ fn fallback_title(url: &str) -> String {
         || lowered == "index.htm"
         || lowered.ends_with(".html")
     {
-        // Python falls back to `parsed.netloc` (userinfo@host:port), or the
-        // raw URL when there is no authority.
+        // Index pages fall back to the authority (host:port), or the raw
+        // URL when there is none.
         let authority = parsed.authority();
         if authority.is_empty() {
             url.to_string()
@@ -343,12 +332,10 @@ fn fallback_title(url: &str) -> String {
     }
 }
 
-/// The GET seam of [`fetch_article_with`] (the Python `fetch_article` took
-/// the HTTP client as an argument, which the tests replaced with a stub).
+/// The GET seam of [`fetch_article_with`].
 pub trait PageTransport: Send + Sync {
-    /// GET one URL. `Err` is the transport failure message (Python's client
-    /// raising); the `Ok` payload is `(body, final_url)` — the final URL
-    /// after redirects, which Python reads from `response.url`.
+    /// GET one URL. `Err` is the transport failure message; the `Ok`
+    /// payload is `(body, final_url)` — the final URL after redirects.
     fn get(&self, url: &str) -> Result<(String, String), String>;
 }
 
@@ -453,7 +440,7 @@ pub fn build_web_markdown(web: &WebRecord, body_markdown: &str) -> String {
     paperflow_core::text::strip_unicode(&lines.join("\n"))
 }
 
-/// Collapse 3+ newlines into exactly two (Python `re.sub(r"\n{3,}", "\n\n", ...)`).
+/// Collapse 3+ newlines into exactly two.
 fn collapse_newlines(value: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"\n{3,}").unwrap());
@@ -480,9 +467,9 @@ mod tests {
             <footer>foot</footer></body></html>";
         let (title, body) = html_to_markdown(html);
         assert_eq!(title, "My Post");
-        // Python ground truth: no inline emphasis conversion (strong stays a
-        // bare word), and every cleaned segment joins with a single space, so
-        // a trailing "." segment keeps a space before it.
+        // No inline emphasis conversion (strong stays a bare word), and
+        // every cleaned segment joins with a single space, so a trailing
+        // "." segment keeps a space before it.
         assert_eq!(
             body,
             "## Title\n\nSome bold text with a [link](https://e.example/link) ."

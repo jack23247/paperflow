@@ -1,9 +1,5 @@
-//! Thin client for the Paperflow ingestion endpoints.
-//!
-//! Port of `bot.main.PaperflowClient`: `POST /api/web`,
-//! `POST /api/papers/upload` and `POST /api/documents/upload`, always
-//! returning `(status, json-object body)` — a non-JSON or non-object body
-//! becomes `{}`.
+//! Thin client for the Paperflow ingestion endpoints. Calls always return
+//! `(status, json-object body)`; a non-JSON or non-object body becomes `{}`.
 
 use std::sync::Arc;
 
@@ -65,9 +61,8 @@ impl PaperflowClient {
 
     /// Upload an office document / markdown / text (multipart `file` field,
     /// long request timeout — conversion and the site build can take minutes).
-    /// Unlike papers the document pipeline has no DOI, so the backend keys
-    /// duplicates on the digest of the uploaded bytes: a byte-identical
-    /// re-upload answers 409, while different bytes get a suffixed slug.
+    /// Byte-identical re-uploads answer 409; different bytes get a suffixed
+    /// slug.
     pub async fn upload_document(
         &self,
         filename: &str,
@@ -103,12 +98,9 @@ impl PaperflowClient {
         Ok((resp.status, json_body(&resp.body)))
     }
 
-    /// Switch one AI pass (`POST /api/system/ai`, JSON form).
-    ///
-    /// A pass the body does not name is left alone, so this changes exactly one
-    /// switch. The backend stores the choice and rebuilds the site before
-    /// answering, and its reply carries the refreshed panel — no second read is
-    /// needed to redraw the message.
+    /// Switch one AI pass (`POST /api/system/ai`, JSON form). The backend
+    /// rebuilds the site before answering and its reply carries the
+    /// refreshed panel.
     pub async fn set_ai_pass(&self, key: &str, enabled: bool) -> Result<(u16, Value), BotError> {
         let resp = self
             .transport

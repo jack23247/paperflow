@@ -1,5 +1,5 @@
 //! Paperflow backend library: REST API, ingestion pipelines and the
-//! zero-JS static site generator (the Rust port of `backend/`).
+//! zero-JS static site generator.
 
 pub mod ai;
 pub mod api;

@@ -1,7 +1,4 @@
-# Paperflow — master Docker Compose deployment
-#
-# Assembles the components, each of which lives in its own directory
-# with its own Dockerfile and docker-compose.yml:
+# Paperflow — master Docker Compose deployment. Components:
 #
 #   docker/backend/ — Rust API + site generation        (port 8000)
 #   converter/      — markitdown conversion sidecar     (no ports; internal)
@@ -9,21 +6,16 @@
 #   docker/bot/     — Telegram ingress for articles     (no ports; outbound
 #                     long-polling of the Telegram Bot API)
 #
-# State lives in two host directories under storage/ (bind-mounted):
+# State lives in two bind-mounted host directories under storage/:
 #   storage/data   — SQLite database, in-flight work dir   (backend, read-write)
 #   storage/static — documentation source tree + built site (backend read-write,
 #                                                        reader read-only)
-# Plain host directories, so a deploy can back up its state directly
-# (stop the stack, tar storage/, done) without any Docker-specific step.
 #
 # Configuration comes from environment variables; see .env.example.
 #
-# A bare `docker compose up --build` from this directory starts the API-only
-# stack (backend + converter + reader). The bot is an opt-in profile:
-# `docker compose --profile bot up --build` (or COMPOSE_PROFILES=bot in .env)
-# runs the full stack. Each component directory can also be deployed on its
-# own (reader/ and docker/bot/ pull in their backend dependency automatically;
-# the bot needs its matching --profile flag there as well).
+# `docker compose up --build` starts the API-only stack (backend + converter
+# + reader). The bot is an opt-in profile: `docker compose --profile bot
+# up --build`, or COMPOSE_PROFILES=bot in .env.
 name: paperflow
 
 include:

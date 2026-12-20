@@ -1,19 +1,8 @@
-//! Deployment-contract tests: the reader must proxy /api/ to the backend,
-//! and the converter sidecar must stay internal-only.
-//!
-//! Port of `backend/tests/test_deploy_config.py` (the converter tests are new
-//! with the multi-format ingestion feature).
-//!
-//! The zero-JS management page (served by the reader) posts its forms
-//! same-origin to relative ``/api/...`` actions. ``reader/nginx/reader.conf``
-//! must therefore proxy ``/api/`` to the backend on the shared compose
-//! network. This test pins that contract so a reader config change cannot
-//! silently break the management page again (the forms would post into a
-//! static server that has no API).
-//!
-//! The converter tests pin the security posture: no published ports, a
-//! healthcheck, a pinned markitdown with the required extras, and the backend
-//! wired to it.
+//! Deployment-contract tests: the reader must proxy /api/ to the backend
+//! (the zero-JS management page posts its forms same-origin to relative
+//! ``/api/...`` actions), and the converter sidecar must stay internal-only:
+//! no published ports, a healthcheck, a pinned markitdown with the required
+//! extras, and the backend wired to it.
 
 use std::fs;
 use std::path::PathBuf;

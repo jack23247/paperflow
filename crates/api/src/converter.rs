@@ -1,15 +1,6 @@
-//! Client for the markitdown converter sidecar (`converter/`).
-//!
-//! The sidecar converts PDF/DOCX/PPTX/XLSX/EPUB byte streams to Markdown.
-//! This module is the Rust side of that HTTP
-//! interface and nothing else: it holds no format knowledge of its own and
-//! never shells out to Python (AGENTS.md architectural rule).
-//!
-//! Structure mirrors [`crate::llm`]: a [`ConverterTransport`] seam (tests
-//! inject a fake; production uses [`ReqwestConverterTransport`] over a
-//! blocking reqwest client, called from the ingestion pipeline's
-//! `spawn_blocking` task), a [`ConverterClient`] that owns the URL and maps
-//! sidecar replies — and sidecar failures — onto a typed [`ConverterError`].
+//! Client for the markitdown converter sidecar (`converter/`), which turns
+//! PDF/DOCX/PPTX/XLSX/EPUB byte streams into Markdown over HTTP. This module
+//! holds no format knowledge of its own.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,10 +19,9 @@ pub struct Conversion {
     pub format: String,
 }
 
-/// Every way a conversion request can fail. The variants carry what the
-/// ingestion layer needs to answer the uploader: content problems
+/// Every way a conversion request can fail: content problems
 /// ([`ConverterError::Rejected`], [`ConverterError::TooLarge`]) are the
-/// file's fault, [`ConverterError::Unreachable`] and
+/// file's fault; [`ConverterError::Unreachable`] and
 /// [`ConverterError::Failed`] are the service's.
 #[derive(Debug, thiserror::Error)]
 pub enum ConverterError {
@@ -65,18 +55,14 @@ pub trait ConverterTransport: Send + Sync {
     fn post(&self, url: &str, filename: &str, body: &[u8]) -> Result<(u16, String), String>;
 }
 
-/// How long one conversion may take. pdfminer is pure Python and slow by
-/// nature (a large PDF can take minutes); the cap matches the sidecar's own
-/// 900 s request timeout so neither side gives up before the other.
+/// How long one conversion may take: pdfminer is slow by nature (a large
+/// PDF can take minutes). Matches the sidecar's own 900 s timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Production transport: builds a blocking reqwest client per call with the
-/// conversion timeout (the pipeline calls it from `spawn_blocking`, like
-/// every other outbound HTTP client in this crate). The client is *not*
-/// held in the struct: a blocking reqwest client owns an internal tokio
-/// runtime, which panics when dropped inside an async context — and tests
-/// build the whole app within one. [`crate::web_fetch::ReqwestPageTransport`]
-/// uses the same per-call pattern.
+/// conversion timeout. The client is *not* held in the struct: a blocking
+/// reqwest client owns an internal tokio runtime, which panics when dropped
+/// inside an async context.
 pub struct ReqwestConverterTransport;
 
 impl ConverterTransport for ReqwestConverterTransport {
@@ -110,8 +96,7 @@ impl ConverterClient {
         Self::with_transport(&settings.converter_url, Arc::new(ReqwestConverterTransport))
     }
 
-    /// Test seam: build over an injected transport (mirrors
-    /// [`crate::llm::LlmClient::with_transport`]).
+    /// Test seam: build over an injected transport.
     pub fn with_transport(base_url: &str, transport: Arc<dyn ConverterTransport>) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -124,8 +109,7 @@ impl ConverterClient {
     }
 
     /// Convert one byte stream. `filename` only carries the extension the
-    /// sidecar allowlists on — the bytes are the content, and the sidecar
-    /// never treats the name as a path or URL.
+    /// sidecar allowlists on; the sidecar never treats the name as a path.
     pub fn convert(&self, filename: &str, bytes: &[u8]) -> Result<Conversion, ConverterError> {
         let (status, body) = self
             .transport
@@ -192,8 +176,8 @@ mod tests {
 
     impl ConverterTransport for FakeTransport {
         fn post(&self, url: &str, filename: &str, body: &[u8]) -> Result<(u16, String), String> {
-            // The seam contract: URL points at /convert, the filename is
-            // handed over verbatim, the body is the raw bytes.
+            // Seam contract: URL points at /convert, filename verbatim,
+            // body is the raw bytes.
             assert!(url.ends_with("/convert"), "unexpected URL: {url}");
             assert!(!filename.is_empty());
             assert!(!body.is_empty());

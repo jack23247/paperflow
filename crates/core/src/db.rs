@@ -1,14 +1,8 @@
-//! SQLite persistence layer (port of `backend/db.py`).
-//!
-//! The schema is **frozen** for existing volumes: the original table
-//! definitions stay byte-equivalent to the Python ones, and new tables may
-//! only be added additively (`CREATE TABLE IF NOT EXISTS`), so existing
-//! volumes keep working. The `documents` table (multi-format ingestion)
-//! is such an addition. The database file is
-//! `storage/data/paperflow.db`, renamed from the original `hub.db` (a
-//! pre-Paperflow leftover) by a one-time file rename on existing volumes.
-//! A single connection sits behind a mutex (ingestion is serialized anyway),
-//! in WAL mode, with one commit per statement like the Python layer.
+//! SQLite persistence layer.
+//! The schema is **frozen** for existing volumes: new tables may only be
+//! added additively (`CREATE TABLE IF NOT EXISTS`). The database file is
+//! `storage/data/paperflow.db`. A single connection sits behind a mutex, in
+//! WAL mode, with one commit per statement.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -64,8 +58,7 @@ CREATE TABLE IF NOT EXISTS web_articles (
 );
 CREATE INDEX IF NOT EXISTS idx_web_articles_url ON web_articles (url);
 
--- Additive (multi-format ingestion): no lookup key besides the unique slug,
--- so no extra index. Existing volumes gain the table on next open.
+-- No lookup key besides the unique slug, so no extra index.
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT NOT NULL UNIQUE,
@@ -75,12 +68,9 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at TEXT NOT NULL
 );
 
--- Additive (upload dedup): SHA-256 of the ingested byte stream per library
--- item. The original PDF/documents are not retained, so the digest of the
--- upload is the only durable "already uploaded" key next to a paper's DOI and
--- a web article's URL. Rows are recorded when an item is published and purged
--- when it is deleted, which makes a deleted item re-uploadable. No extra
--- index: the primary key serves the digest lookup.
+-- SHA-256 of ingested bytes per library item: recorded when an item is
+-- published, purged when deleted (a deleted item is re-uploadable). The
+-- primary key serves the digest lookup.
 CREATE TABLE IF NOT EXISTS content_digests (
     kind TEXT NOT NULL,
     sha256 TEXT NOT NULL,
@@ -89,24 +79,17 @@ CREATE TABLE IF NOT EXISTS content_digests (
     PRIMARY KEY (kind, sha256)
 );
 
--- Additive (runtime AI toggles): the management page switches each LLM pass on
--- or off without a restart. A row exists only once the operator has touched
--- that switch; a missing row means "fall back to the environment default", so
--- an instance that never opens the page behaves exactly as before. Existing
--- volumes gain the table on next open. No extra index: the primary key is the
--- only lookup.
+-- Runtime AI toggles: a row exists only once the operator has touched the
+-- switch; a missing row means "fall back to the environment default".
 CREATE TABLE IF NOT EXISTS ai_settings (
     pass TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL
 );
 
--- Additive (queued ingestion): the upload form answers immediately and a
--- background worker does the work, so the browser needs somewhere to read the
--- outcome. The uploaded bytes are held in memory and are not durable, so a job
--- left open across a restart is marked abandoned rather than left refreshing
--- forever. Existing volumes gain the table on next open. No extra index: the
--- queue is drained in id order, and terminal rows are pruned after a
--- retention window, so the table stays small.
+-- Queued ingestion: the upload form answers immediately and a background
+-- worker does the work. The uploaded bytes live in memory, so a job left
+-- open across a restart is marked abandoned. Terminal rows are pruned after
+-- a retention window.
 CREATE TABLE IF NOT EXISTS ingest_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -118,16 +101,11 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
     message TEXT NOT NULL DEFAULT ''
 );
 
--- Additive (crash-safe publication): a single-row write-ahead journal. A
--- pipeline operation snapshots the record tables here before its first
--- mutation; a crash mid-publication is reconciled at startup — the snapshot
--- is restored (the live tree is still the previous generation) or the row is
--- resolved (the interrupted swap was completed) — before any write is
--- accepted. The phase records rollback intent: `''` while the operation is
--- still mutating, `rolling_back` once its compensation has begun, so a
--- retained publication marker is never mistaken for "the new generation is
--- authoritative". Existing volumes gain the table (and the column) on next
--- open.
+-- Crash-safe publication: a single-row write-ahead journal. A pipeline
+-- operation snapshots the record tables here before its first mutation; a
+-- crash mid-publication is reconciled at startup. The phase records rollback
+-- intent: '' while the operation is mutating, 'rolling_back' once its
+-- compensation has begun.
 CREATE TABLE IF NOT EXISTS publication_journal (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     op TEXT NOT NULL,
@@ -140,7 +118,7 @@ CREATE TABLE IF NOT EXISTS publication_journal (
 /// The journal phase a failed operation records before it rolls its database
 /// changes back. While the phase holds this value, the *previous* generation
 /// is authoritative: startup recovery retracts the files to it instead of
-/// finishing the interrupted swap, and reconciliation reverts the journal.
+/// finishing the interrupted swap.
 pub const JOURNAL_PHASE_ROLLING_BACK: &str = "rolling_back";
 
 /// Thread-safe wrapper around a single SQLite connection.
@@ -157,9 +135,7 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
-        // Additive migration: a volume created before the journal carried a
-        // phase keeps its row; the column is added with the default. Fresh
-        // volumes already have it from the schema above.
+        // Older volumes lack the phase column; add it with the default.
         let has_phase: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('publication_journal') WHERE name = 'phase'",
             [],
@@ -176,19 +152,14 @@ impl Database {
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        // The connection is only ever touched through this mutex; a poisoned
-        // lock means a prior statement panicked mid-query, and the database
-        // file itself is still consistent (one commit per statement).
+        // A poisoned lock means a prior statement panicked mid-query; the
+        // database file is still consistent (one commit per statement).
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // --- Papers ------------------------------------------------------------------
-
     /// Insert a paper row and return the `AUTOINCREMENT` id it was assigned.
-    ///
-    /// The id is the row's immutable identity — never reused, so it names
-    /// exactly one paper even after its slug is deleted and taken by another
-    /// item. Callers stamp it back onto the record they hand out.
+    /// The id is never reused, so it names exactly one paper even after its
+    /// slug is deleted and taken by another item.
     pub fn insert_paper(&self, paper: &PaperRecord, has_summary: bool) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
@@ -288,8 +259,6 @@ impl Database {
         Ok(changed > 0)
     }
 
-    // --- Web articles ---------------------------------------------------------------
-
     /// Insert a web-article row and return its assigned immutable id (see
     /// [`Database::insert_paper`]).
     pub fn insert_web_article(&self, web: &WebRecord) -> Result<i64> {
@@ -364,8 +333,6 @@ impl Database {
             .query_row("SELECT COUNT(*) FROM web_articles", [], |row| row.get(0))?)
     }
 
-    // --- Documents ---------------------------------------------------------------
-
     /// Insert a document row and return its assigned immutable id (see
     /// [`Database::insert_paper`]).
     pub fn insert_document(&self, document: &DocumentRecord) -> Result<i64> {
@@ -428,15 +395,10 @@ impl Database {
             .query_row("SELECT COUNT(*) FROM documents", [], |row| row.get(0))?)
     }
 
-    // --- Upload digests --------------------------------------------------------------
-
     /// Record that `slug` in library `kind` was ingested from the byte stream
-    /// with this SHA-256 hex digest.
-    ///
-    /// Callers hold the ingestion lock and have already checked
-    /// [`Database::find_digest`], so the `(kind, sha256)` primary key is the
-    /// race-safe backstop rather than the normal path; a violation surfaces as
-    /// [`DbError::Sql`] and the caller rolls the item back.
+    /// with this SHA-256 hex digest. The `(kind, sha256)` primary key is the
+    /// race-safe backstop: a violation surfaces as [`DbError::Sql`] and the
+    /// caller rolls the item back.
     pub fn record_digest(
         &self,
         kind: DigestKind,
@@ -464,8 +426,7 @@ impl Database {
             .optional()?)
     }
 
-    /// The digest recorded for `slug` in library `kind`, if any. Items
-    /// ingested before the digest table existed have no row.
+    /// The digest recorded for `slug` in library `kind`, if any.
     pub fn digest_of(&self, kind: DigestKind, slug: &str) -> Result<Option<String>> {
         Ok(self
             .lock()
@@ -486,8 +447,6 @@ impl Database {
         )?;
         Ok(())
     }
-
-    // --- AI passes -----------------------------------------------------------------
 
     /// The operator's stored preference for one AI pass, or `None` when they
     /// have never touched it (the caller then falls back to the environment
@@ -514,8 +473,6 @@ impl Database {
         )?;
         Ok(())
     }
-
-    // --- Builds --------------------------------------------------------------------
 
     pub fn insert_build(
         &self,
@@ -554,12 +511,9 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    // --- Ingest jobs ----------------------------------------------------------------
-
     /// Queue an ingestion and return its id. The job starts in `preparing`
     /// and stays unclaimable until [`Database::mark_ingest_job_queued`]
-    /// flips it: the caller stores the uploaded bytes first, so a worker can
-    /// never claim a job whose bytes are not held yet.
+    /// flips it: the caller stores the uploaded bytes first.
     pub fn insert_ingest_job(&self, kind: &str, created_at: &str) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
@@ -589,11 +543,8 @@ impl Database {
     }
 
     /// Claim the oldest queued job and mark it running, or `None` when the
-    /// queue is empty.
-    ///
-    /// The claim is a conditional update rather than a read followed by a
-    /// write, so a job can never be handed to two workers even if a second
-    /// one is ever started.
+    /// queue is empty. The claim is a conditional update, so a job can never
+    /// be handed to two workers.
     pub fn claim_ingest_job(&self, started_at: &str) -> Result<Option<IngestJob>> {
         let conn = self.lock();
         let Some(id) = conn
@@ -648,11 +599,8 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Abandon every unfinished job, returning how many.
-    ///
-    /// The uploaded bytes live in memory, so a job whose process went away —
-    /// including one still `preparing`, whose bytes were never stored — can
-    /// never run. Saying so beats leaving a status page refreshing forever.
+    /// Abandon every unfinished job, returning how many. The uploaded bytes
+    /// live in memory, so a job whose process went away can never run.
     pub fn abandon_open_ingest_jobs(&self, finished_at: &str, message: &str) -> Result<usize> {
         Ok(self.lock().execute(
             "UPDATE ingest_jobs SET status = 'abandoned', finished_at = ?1, message = ?2 \
@@ -662,14 +610,8 @@ impl Database {
     }
 
     /// Delete terminal jobs finished before `cutoff` (an ISO timestamp),
-    /// returning how many went.
-    ///
-    /// A job's outcome is read once, shortly after it finishes, so keeping
-    /// every finished job forever would grow the table without bound. Only
-    /// terminal rows are candidates: `preparing`, `queued` and `running`
-    /// jobs — the ones a browser may still be waiting on — are never
-    /// touched. Every terminal writer stamps `finished_at`, so no ambiguous
-    /// row exists.
+    /// returning how many went. Active jobs (`preparing`, `queued`,
+    /// `running`) are never touched.
     pub fn prune_terminal_ingest_jobs(&self, cutoff: &str) -> Result<usize> {
         Ok(self.lock().execute(
             "DELETE FROM ingest_jobs WHERE status IN ('done', 'failed', 'abandoned') \
@@ -678,20 +620,9 @@ impl Database {
         )?)
     }
 
-    // --- Publication journal ---------------------------------------------------------
-
     /// Snapshot the record tables and journal the snapshot as the pending
-    /// publication, in one transaction.
-    ///
-    /// Call this before the first record mutation of a pipeline operation.
-    /// A crash after that point leaves the journal behind, and startup
-    /// reconciliation either restores the snapshot (no publication marker:
-    /// the live tree is still the previous generation, so the database is
-    /// ahead of the files) or resolves it (marker present: the interrupted
-    /// swap is completed, so database and files agree on the new
-    /// generation). A leftover journal is overwritten by the next operation:
-    /// an operation that failed and rolled back leaves the database exactly
-    /// at its own snapshot, so the next snapshot is equivalent.
+    /// publication, in one transaction. Call before the first record mutation
+    /// of a pipeline operation; a crash afterwards is reconciled at startup.
     pub fn begin_publication(&self, op: &str) -> Result<()> {
         let mut conn = self.lock();
         let txn = conn.transaction()?;
@@ -725,8 +656,6 @@ impl Database {
     /// The phase of the pending publication, if the journal holds one:
     /// `""` while the operation is still mutating,
     /// [`JOURNAL_PHASE_ROLLING_BACK`] once its compensation has begun.
-    /// Startup reads this before the coordinator recovers: the phase, not
-    /// the marker alone, says which generation is authoritative.
     pub fn publication_phase(&self) -> Result<Option<String>> {
         Ok(self
             .lock()
@@ -739,9 +668,7 @@ impl Database {
     }
 
     /// Record the rollback intent: a failed operation is about to put its
-    /// database changes back. Best effort — callers log a failure — and
-    /// gone with the journal row: resolving or reverting removes it, and
-    /// the next operation's snapshot starts over at `""`.
+    /// database changes back. Best effort; callers log a failure.
     pub fn set_publication_rolling_back(&self) -> Result<()> {
         self.lock().execute(
             "UPDATE publication_journal SET phase = ?1 WHERE id = 1",
@@ -759,12 +686,9 @@ impl Database {
     }
 
     /// Restore the journaled snapshot over the record tables and clear the
-    /// journal, in one transaction. No-op when nothing is pending.
-    ///
-    /// This is the crash counterpart of the pipelines' row-by-row rollback:
-    /// where that one restores only the rows an operation touched, this
-    /// replaces whole tables, so a database left torn by a crash mid-mutation
-    /// comes back exactly as it was before the operation began.
+    /// journal, in one transaction. No-op when nothing is pending. Unlike
+    /// the pipelines' row-by-row rollback, this replaces whole tables, so a
+    /// database torn by a crash comes back exactly as it was.
     pub fn revert_publication(&self) -> Result<()> {
         let mut conn = self.lock();
         let txn = conn.transaction()?;
@@ -809,11 +733,9 @@ impl Database {
     }
 }
 
-/// The columns each record table contributes to the publication snapshot,
-/// in snapshot order. The `AUTOINCREMENT` id is part of the snapshot on
-/// purpose: it is the row's immutable identity (a replacement confirmation
-/// is bound to it), so a revert must restore rows with their original ids,
-/// not fresh rowids.
+/// The columns each record table contributes to the publication snapshot, in
+/// snapshot order. The `AUTOINCREMENT` id is included so a revert restores
+/// rows with their original ids, not fresh rowids.
 const PUBLICATION_PAPER_COLUMNS: [&str; 10] = [
     "id",
     "slug",
@@ -1059,7 +981,6 @@ mod tests {
             db.digest_of(DigestKind::Paper, "some-paper").unwrap(),
             Some("abc".to_string())
         );
-        // The other library is untouched by the same digest...
         assert_eq!(db.find_digest(DigestKind::Document, "abc").unwrap(), None);
         db.record_digest(
             DigestKind::Document,
@@ -1072,7 +993,7 @@ mod tests {
             db.find_digest(DigestKind::Document, "abc").unwrap(),
             Some("some-doc".to_string())
         );
-        // ...and a second record of the same pair is a primary-key violation.
+        // A second record of the same pair is a primary-key violation.
         assert!(db
             .record_digest(
                 DigestKind::Paper,
@@ -1085,7 +1006,6 @@ mod tests {
         db.delete_digests_for(DigestKind::Paper, "some-paper")
             .unwrap();
         assert_eq!(db.find_digest(DigestKind::Paper, "abc").unwrap(), None);
-        // Deleting one library's digest leaves the other's in place.
         assert_eq!(
             db.find_digest(DigestKind::Document, "abc").unwrap(),
             Some("some-doc".to_string())
@@ -1131,8 +1051,6 @@ mod tests {
     fn restarting_abandons_the_jobs_whose_bytes_are_gone() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
-        // A job that never got its bytes stored (`preparing`) is as lost as
-        // one mid-run: the bytes lived in the process that is now gone.
         let preparing = db.insert_ingest_job("paper", "t").unwrap();
         let queued = db.insert_ingest_job("paper", "t").unwrap();
         db.mark_ingest_job_queued(queued).unwrap();
@@ -1218,10 +1136,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("paperflow.db")).unwrap();
 
-        // A small library: one paper with a digest and a summary flag, one
-        // document, one article. The ids are stamped back from the inserts:
-        // the snapshot carries them, and the revert must restore the exact
-        // identities.
+        // One paper (with a digest and a summary flag), one document, one
+        // article; ids are stamped back from the inserts.
         let mut paper = PaperRecord {
             id: 0,
             slug: "some-paper".to_string(),
@@ -1255,15 +1171,13 @@ mod tests {
         };
         article.id = db.insert_web_article(&article).unwrap();
 
-        // The journal snapshots the whole library and names the operation.
         db.begin_publication("test-op").unwrap();
         assert_eq!(
             db.pending_publication().unwrap().as_deref(),
             Some("test-op")
         );
 
-        // A replacement gone wrong: the paper and its digest are replaced by
-        // another paper, the article is deleted.
+        // Replace the paper and its digest; delete the article.
         let replacement = PaperRecord {
             id: 0,
             slug: "other-paper".to_string(),
@@ -1278,9 +1192,7 @@ mod tests {
             .unwrap();
         db.delete_web("some-site").unwrap();
 
-        // Reverting puts every table back exactly as it was snapshotted —
-        // including the summary flag and the old digest — and clears the
-        // journal.
+        // Reverting restores every table and clears the journal.
         db.revert_publication().unwrap();
         assert_eq!(db.pending_publication().unwrap(), None);
         let (restored, had_summary) = db.get_paper_with_summary("some-paper").unwrap().unwrap();
@@ -1328,12 +1240,7 @@ mod tests {
         // Resolving with nothing pending is a no-op.
         db.resolve_publication().unwrap();
 
-        // A leftover journal is overwritten by the next operation's snapshot:
-        // reverting then restores *that* operation's starting state, not the
-        // older one. This is what makes a failed-and-rolled-back operation
-        // self-healing — its rollback leaves the database at its own snapshot,
-        // so the next operation snapshots the same state and overwriting is a
-        // no-op in effect.
+        // A leftover journal is overwritten by the next operation's snapshot.
         db.begin_publication("op-1").unwrap();
         db.rename_paper("some-paper", "First Title").unwrap();
         db.begin_publication("op-2").unwrap();
@@ -1356,8 +1263,6 @@ mod tests {
         db.begin_publication("op").unwrap();
         assert_eq!(db.publication_phase().unwrap().as_deref(), Some(""));
 
-        // Recording the intent is what the compensation handlers do before
-        // they touch rows; the next snapshot starts over at "".
         db.set_publication_rolling_back().unwrap();
         assert_eq!(
             db.publication_phase().unwrap().as_deref(),
@@ -1373,10 +1278,8 @@ mod tests {
         );
         db.revert_publication().unwrap();
 
-        // A volume from before the column existed (the journal shipped in
-        // 9d4f3e8 without a phase): opening it adds the column and keeps
-        // the pending row — a legacy journal was always mid-mutation, so
-        // its phase is the default "".
+        // Simulate a volume from before the phase column existed: opening it
+        // adds the column and keeps the pending row.
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(

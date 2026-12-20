@@ -1,5 +1,3 @@
-//! Port of `backend/tests/test_db.py`.
-
 use paperflow_core::db::Database;
 use paperflow_core::models::{DigestKind, DocumentRecord, PaperRecord, WebRecord};
 
@@ -88,11 +86,9 @@ fn duplicate_slug_is_rejected() {
 
 #[test]
 fn the_row_id_separates_records_that_share_slug_and_timestamp() {
-    // F16: a slug is reused as soon as its row is gone, and `created_at`
-    // only distinguishes rows to the second — two successive records can
-    // share both. The AUTOINCREMENT id never collides, and it is what
-    // replacement confirmations are bound to, so a stale confirmation can
-    // never match the newer row.
+    // A slug is reused as soon as its row is gone, and `created_at` only
+    // distinguishes rows to the second — two successive records can share
+    // both; only the AUTOINCREMENT id stays unique.
     let (_dir, db) = temp_db();
     let original = paper("note", "2026-12-18T00:00:00Z");
     let original_id = db.insert_paper(&original, false).unwrap();
@@ -203,9 +199,8 @@ fn duplicate_document_slug_is_rejected() {
 
 #[test]
 fn documents_table_is_additive_for_existing_volumes() {
-    // An "old" database (papers + web_articles + builds only, the Python
-    // schema) must gain the documents table on open without losing rows —
-    // the compatibility contract for existing storage/data volumes.
+    // An "old" database (papers + web_articles + builds only) must gain the
+    // documents table on open without losing rows.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paperflow.db");
     {
@@ -244,23 +239,19 @@ fn documents_table_is_additive_for_existing_volumes() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    // Existing data survived...
     assert_eq!(
         db.get_paper("legacy").unwrap().unwrap().title,
         "Legacy Paper"
     );
-    // ...and the new table is usable.
     db.insert_document(&document("migrated", "2024-02-01T00:00:00Z"))
         .unwrap();
     assert_eq!(db.get_document("migrated").unwrap().unwrap().format, "docx");
-    // ...and so is the additive digest table.
     db.record_digest(DigestKind::Paper, "abc", "legacy", "2024-02-02T00:00:00Z")
         .unwrap();
     assert_eq!(
         db.find_digest(DigestKind::Paper, "abc").unwrap(),
         Some("legacy".to_string())
     );
-    // ...and so is the additive AI-switch table.
     db.set_ai_pass("summarization", false).unwrap();
     assert_eq!(db.ai_pass_enabled("summarization").unwrap(), Some(false));
 }
@@ -268,8 +259,8 @@ fn documents_table_is_additive_for_existing_volumes() {
 #[test]
 fn ai_pass_preferences_round_trip_and_default_to_absent() {
     let (_dir, db) = temp_db();
-    // No row means "the operator has not chosen", which is what lets the
-    // environment default apply.
+    // No row means "the operator has not chosen", so the environment default
+    // applies.
     assert_eq!(db.ai_pass_enabled("summarization").unwrap(), None);
 
     db.set_ai_pass("summarization", true).unwrap();

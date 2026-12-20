@@ -1,20 +1,9 @@
-# Paperflow bot — Telegram ingress for web-article URLs (no exposed ports)
-#
-# Long-polls the Telegram Bot API and forwards article URLs to the backend
+# Paperflow bot — Telegram ingress for web-article URLs (no exposed ports):
+# long-polls the Telegram Bot API and forwards article URLs to the backend
 # over HTTP only (PAPERFLOW_API_URL). Disabled (the process parks) unless
-# TELEGRAM_BOT_TOKEN is set. READER_URL is the base URL used to build
-# reader links in bot replies.
-#
-# The bot is an opt-in profile: a bare `docker compose up` (at the repo root
-# or from this directory) skips it, so an API-only deployment (backend +
-# reader) needs no extra flag.
-#
-# Standalone deployment: from this directory
-# `docker compose --profile bot up --build` brings up the bot plus its backend
-# dependency (this file includes docker/backend/docker-compose.yml), under
-# project `paperflow-bot` (state in the storage/ directories at the repo
-# root). The repo-root docker-compose.yml includes this file for the full
-# stack; the root project name then overrides this one.
+# TELEGRAM_BOT_TOKEN is set. Opt-in profile: a bare `docker compose up`
+# skips it; from this directory, `docker compose --profile bot up --build`
+# brings up the bot plus its backend dependency.
 name: paperflow-bot
 
 include:

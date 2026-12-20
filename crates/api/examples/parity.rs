@@ -1,7 +1,6 @@
-//! Phase 0 fidelity harness: runs the Rust pdfmd extraction over the
-//! `test-pdfs/` corpus and diffs it against the Python (pymupdf4llm)
-//! goldens in `/tmp/paperflow-goldens/goldens.json`.
-//!
+//! Fidelity harness: runs the Rust pdfmd extraction over the `test-pdfs/`
+//! corpus and diffs it against the reference (pymupdf4llm) goldens in
+//! `/tmp/paperflow-goldens/goldens.json`.
 //! Usage: `cargo run -p paperflow-api --example parity [goldens.json]`
 
 use std::collections::BTreeMap;
@@ -82,7 +81,6 @@ fn main() {
             }
         };
 
-        // --- metadata parity ------------------------------------------------
         match doc.extract_metadata() {
             Ok(meta) => {
                 let mut doc_ok = true;
@@ -101,7 +99,7 @@ fn main() {
                         doc_ok = false;
                         meta_field_mismatches.push((
                             name.clone(),
-                            format!("{field}: rust={got:?} python={want:?}"),
+                            format!("{field}: got={got:?} golden={want:?}"),
                         ));
                     }
                 }
@@ -114,7 +112,6 @@ fn main() {
             }
         }
 
-        // --- markdown fidelity ----------------------------------------------
         let produced = doc.extract_markdown().unwrap_or_default();
         let coverage = word_coverage(&golden.markdown, &produced);
         total_coverage += coverage;

@@ -1,20 +1,13 @@
 //! PDF text, metadata and Markdown extraction using pdfmd (pure Rust) and
-//! lopdf (info dictionary).
-//!
-//! Port of `backend/pdf_extract.py`. All access happens on the in-memory PDF
-//! byte stream, so the PDF is never written to disk. pdfmd converts the whole
-//! document to Markdown in one pass (headings, GFM tables, lists and columns
-//! included); lopdf reads the info dictionary in a metadata-only pass. The
-//! plain text layer the metadata heuristics and the summarizer consume is the
-//! Markdown with its syntax stripped (see [`strip_markdown`]).
-//!
-//! The metadata heuristics (title, authors, year, venue, DOI) are a
-//! one-to-one port of the Python ones — they are pure text processing and
-//! behave identically. Failure modes: encrypted or unparseable PDFs fail at
-//! [`PdfDoc::open`] (the upload is rejected); scanned pages without a text
-//! layer contribute no text and publish behind the placeholder in
-//! [`build_paper_markdown`]. An info-dictionary read failure degrades to
-//! text-only heuristics, never to a failed job.
+//! lopdf (info dictionary). All access happens on the in-memory PDF byte
+//! stream, so the PDF is never written to disk; the plain text layer the
+//! metadata heuristics and the summarizer consume is the converted Markdown
+//! with its syntax stripped (see `strip_markdown`).
+//! Failure modes: encrypted or unparseable PDFs fail at [`PdfDoc::open`] (the
+//! upload is rejected); scanned pages without a text layer contribute no text
+//! and publish behind the placeholder in [`build_paper_markdown`]. An
+//! info-dictionary read failure degrades to text-only heuristics, never to a
+//! failed job.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -32,23 +25,18 @@ pub enum PdfError {
     Convert(#[from] pdfmd::Error),
 }
 
-/// Collapse all whitespace runs into single spaces (Python `_clean`).
+/// Collapse all whitespace runs into single spaces.
 pub fn clean(value: &str) -> String {
     ws_re().replace_all(value, " ").trim().to_string()
 }
-
-// --- low-level extraction ----------------------------------------------------
 
 /// pdfmd's inter-page separator with `include_page_breaks` set (a `---`
 /// horizontal rule surrounded by blank lines).
 const PAGE_BREAK: &str = "\n\n---\n\n";
 
-/// A loaded PDF: all extraction entry points run against one conversion.
-///
-/// pdfmd converts the whole document in a single pass and lopdf reads the
-/// info dictionary in a metadata-only pass; both results are cached here, so
-/// the pipeline converts once and derives text, Markdown and metadata from
-/// the same values.
+/// A loaded PDF: all extraction entry points run against one conversion,
+/// caching both the pdfmd Markdown and the lopdf info dictionary so the
+/// pipeline converts once.
 pub struct PdfDoc {
     markdown: String,
     text: String,
@@ -57,11 +45,9 @@ pub struct PdfDoc {
 }
 
 impl PdfDoc {
-    /// Load a PDF from an in-memory byte stream (never touches disk).
-    ///
-    /// The conversion is required: an encrypted or unparseable document
-    /// fails here and the upload is rejected. The info-dictionary read is
-    /// best-effort and never fails the job.
+    /// Load a PDF from an in-memory byte stream (never touches disk). The
+    /// conversion is required — an encrypted or unparseable document fails
+    /// here — while the info-dictionary read is best-effort.
     pub fn open(bytes: &[u8]) -> Result<Self, PdfError> {
         let converted = pdfmd::convert_pdf_to_markdown(
             bytes,
@@ -106,17 +92,15 @@ impl PdfDoc {
     }
 
     /// The PDF info-dictionary fields the metadata-repair prompt reads
-    /// (cleaned, non-empty), keyed the way Python's `doc.metadata` names them.
+    /// (cleaned, non-empty).
     pub fn raw_info(&self) -> std::collections::BTreeMap<String, String> {
         self.info.clone()
     }
 }
 
 /// Extract the full text of a PDF (Markdown stripped), pages joined
-/// with blank lines.
-///
-/// Convenience wrapper: converts the PDF, extracts, drops it. The pipeline
-/// uses [`PdfDoc`] to convert large documents only once.
+/// with blank lines. A convenience wrapper that converts, extracts and
+/// drops in one go; the pipeline uses [`PdfDoc`] to convert only once.
 pub fn extract_text(bytes: &[u8]) -> Result<String, PdfError> {
     Ok(PdfDoc::open(bytes)?.extract_text())
 }
@@ -131,14 +115,11 @@ pub fn extract_markdown(bytes: &[u8]) -> Result<String, PdfError> {
     PdfDoc::open(bytes)?.extract_markdown()
 }
 
-// --- text layer ---------------------------------------------------------------
-
 /// The plain text layer: pdfmd Markdown reduced to text for the metadata
 /// heuristics and the summarizer. Heading markers, list bullets, table
 /// pipes and separator rows, emphasis asterisks, code-fence lines,
 /// blockquote markers, horizontal rules (pdfmd's page breaks), image links
-/// and link syntax lose their markup; the text content and the paragraph
-/// structure stay. Code inside fences is kept verbatim.
+/// and link syntax lose their markup; code inside fences is kept verbatim.
 fn strip_markdown(markdown: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut in_fence = false;
@@ -165,9 +146,8 @@ fn strip_markdown(markdown: &str) -> String {
         text = blockquote_re().replace(&text, "").to_string();
         text = image_re().replace_all(&text, "").to_string();
         text = link_re().replace_all(&text, "$1").to_string();
-        // pdfmd styles emphasis with asterisks; footnote asterisks in the
-        // source text are noise for the heuristics too. Markers sit flush
-        // against their word, so they drop without leaving a gap.
+        // pdfmd styles emphasis with asterisks; markers sit flush against
+        // their word, so they drop without leaving a gap.
         text = text.replace('*', "");
         text = text.replace('|', " ");
         lines.push(clean(&text));
@@ -205,9 +185,9 @@ fn first_page_text_of(markdown: &str) -> String {
 }
 
 /// The PDF info-dictionary fields the heuristics and the repair prompt read
-/// (Python-style keys, cleaned, non-empty). Best-effort: a lopdf failure
-/// (encrypted or malformed trailer) yields an empty map so a metadata
-/// problem can never block ingestion.
+/// (cleaned, non-empty). Best-effort: a lopdf failure (encrypted or malformed
+/// trailer) yields an empty map so a metadata problem can never block
+/// ingestion.
 fn load_info_dict(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
     let mut map = std::collections::BTreeMap::new();
     let Ok(meta) = lopdf::Document::load_metadata_mem(bytes) else {
@@ -251,8 +231,6 @@ fn link_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap())
 }
-
-// --- metadata heuristics -----------------------------------------------------
 
 fn doi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -469,7 +447,7 @@ fn name_particles() -> &'static HashMap<&'static str, ()> {
     })
 }
 
-/// Python's `str.isupper()`: at least one cased char, none lowercase.
+/// `str.isupper()`-style check: at least one cased char, none lowercase.
 fn is_upper(word: &str) -> bool {
     let mut cased = false;
     for ch in word.chars() {
@@ -488,19 +466,16 @@ fn first_line_title(first_page: &str) -> String {
         let line = clean(line);
         if line.chars().count() >= 8 {
             let truncated = head_chars(&line, 200);
-            // Python's `rstrip(".,;:")`: any of those chars, not the substring.
             return truncated.trim_end_matches(['.', ',', ';', ':']).to_string();
         }
     }
     String::new()
 }
 
-/// Candidate author names found on a single first-page line.
-///
-/// Port of `_name_parts_from_line`: handles comma-separated names, "A and B"
-/// pairs, glued affiliation superscripts, all-caps IEEE-Access names and
-/// Springer's single-letter ORCID badge. An empty list means the line does
-/// not read as author names.
+/// Candidate author names found on a single first-page line: handles
+/// comma-separated names, "A and B" pairs, glued affiliation superscripts,
+/// all-caps IEEE-Access names and Springer's single-letter ORCID badge. An
+/// empty list means the line does not read as author names.
 fn name_parts_from_line(raw_line: &str) -> Vec<String> {
     let mut line = clean(raw_line);
     line = footnote_markers_re().replace_all(&line, " ").to_string();
@@ -624,8 +599,7 @@ fn fallback_authors(first_page: &str) -> Vec<String> {
     found
 }
 
-/// The most frequent item, ties broken by first appearance (Python's
-/// `Counter.most_common(1)`).
+/// The most frequent item, ties broken by first appearance.
 fn most_common_first(items: impl Iterator<Item = String>) -> Option<String> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for item in items {
@@ -709,7 +683,6 @@ fn extract_metadata_impl(
 
     let doi = doi_re()
         .find(head_chars(all_text, 20000))
-        // Python's `rstrip(".,;:")`: any of those chars, not the substring.
         .map(|m| {
             m.as_str()
                 .trim_end_matches(['.', ',', ';', ':'])
@@ -772,14 +745,11 @@ fn escape_angle_brackets(value: &str) -> String {
 
 /// Render the paper Markdown document (metadata table, optional summary and
 /// full text, plus the notice shown when a cleanup pass adjusted the text).
-///
 /// `cleaned` says whether the cleanup pass adjusted the body, and drives the
 /// disclosure under the full text. `cleanup_summary` is
 /// [`crate::md_clean::cleanup_summary`], published at the very end of the page
 /// and linked from the disclosure; pass `None` when the summary of changes is
 /// switched off or there is nothing to report.
-///
-/// Port of `build_paper_markdown`.
 pub fn build_paper_markdown(
     meta: &PaperMetadata,
     body_markdown: &str,
@@ -901,15 +871,15 @@ mod tests {
     fn first_line_title_skips_short_lines() {
         let page = "12\nA Proper Paper Title Here\nmore";
         assert_eq!(first_line_title(page), "A Proper Paper Title Here");
-        // Mirrors Python: any line of >= 8 chars qualifies, even "also tiny".
+        // Any line of >= 8 chars qualifies.
         assert_eq!(first_line_title("tiny\nalso tiny"), "also tiny");
         assert_eq!(first_line_title("12\nab\ncd"), "");
     }
 
     #[test]
     fn author_names_from_comma_line() {
-        // Single-word names are rejected by the 2..=4 word rule (Python
-        // ground truth: "Wong, Gao, and Li" -> []); multi-word names pass.
+        // Single-word names are rejected by the 2..=4 word rule;
+        // multi-word names pass.
         assert_eq!(
             name_parts_from_line("Karina Zhao, Maria Wong"),
             vec!["Karina Zhao", "Maria Wong"]
@@ -935,10 +905,9 @@ mod tests {
     }
 
     #[test]
-    fn name_fragments_follow_python_rules() {
-        // Python ground truth: both "and" fragments pass the filters, so the
-        // line yields two names (the docstring's rejection only applies when
-        // a fragment fails the filters).
+    fn name_fragments_are_split_on_particles() {
+        // Both "and" fragments pass the filters, so the line yields two
+        // names; a fragment failing the filters rejects the whole line.
         assert_eq!(
             name_parts_from_line("Combining Dynamic Slicing and Spectrum-Based Testing"),
             vec!["Combining Dynamic Slicing", "Spectrum-Based Testing"]

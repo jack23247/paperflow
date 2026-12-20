@@ -1,13 +1,8 @@
 //! The AI switches, offered from the bot the way the management page offers
-//! tickboxes.
-//!
-//! Telegram has no forms, so a panel is a message plus an inline keyboard: one
-//! button per pass, showing its current state, that posts the opposite state to
-//! `POST /api/system/ai` and then edits the message in place. The buttons only
-//! appear while the configured model is answering, for the same reason the page
-//! hides them: a switch that cannot do anything is worse than no switch, and
-//! every LLM failure is fail-soft, so an unreachable endpoint looks exactly like
-//! a paper that simply got no summary.
+//! tickboxes: a message plus an inline keyboard — one button per pass, showing
+//! its current state, that posts the opposite state to `POST /api/system/ai`
+//! and then edits the message in place. Buttons appear only while the
+//! configured model is answering.
 
 use serde_json::{json, Value};
 
@@ -55,10 +50,8 @@ pub struct AiPanel {
 }
 
 impl AiPanel {
-    /// Read a panel out of a `GET`/`POST /api/system/ai` body.
-    ///
-    /// Anything that is not the documented shape becomes `None`, so the caller
-    /// can say so instead of rendering switches it cannot drive.
+    /// Read a panel out of a `GET`/`POST /api/system/ai` body. Anything that
+    /// is not the documented shape becomes `None`.
     pub fn from_value(value: &Value) -> Option<Self> {
         let passes = value.get("passes")?.as_array()?;
         let mut out = Vec::with_capacity(passes.len());
@@ -121,11 +114,9 @@ ingestion; pages already published keep what they were built with.",
         out
     }
 
-    /// The inline keyboard, or `None` when there is nothing to switch.
-    ///
-    /// A button's `callback_data` carries the state it would *set*, not the one
-    /// it shows, so a press is an absolute write: a stale message cannot flip a
-    /// pass the wrong way, and pressing twice is a no-op.
+    /// The inline keyboard, or `None` when there is nothing to switch. A
+    /// button's `callback_data` carries the state it would *set*, so a press
+    /// is an absolute write: pressing twice is a no-op.
     pub fn keyboard(&self) -> Option<Value> {
         if !self.switchable() {
             return None;
@@ -225,12 +216,11 @@ pub async fn send_panel(
     Ok(())
 }
 
-/// Apply one switch press and refresh the panel message in place.
-///
-/// The callback is acknowledged before the request goes out: the backend stores
-/// the choice and then rebuilds the whole site, which can take long enough that
-/// a spinner on the button would look like a hang. A failure is reported as a
-/// separate message, because the acknowledgment has already been spent.
+/// Apply one switch press and refresh the panel message in place. The
+/// callback is acknowledged before the request goes out: the backend rebuilds
+/// the whole site, which can outlast the button's spinner. A failure is
+/// reported as a separate message, because the acknowledgment has already
+/// been spent.
 pub async fn apply_switch(
     settings: &BotSettings,
     api: &TelegramApi,
@@ -244,8 +234,7 @@ pub async fn apply_switch(
         return Ok(());
     };
     let Some((key, enabled)) = parse_callback(data) else {
-        // Not one of our switches, or a keyboard from an older message: stop
-        // the spinner and leave the message alone.
+        // Not one of our switches: stop the spinner, leave the message alone.
         api.answer_callback_query(query_id, "").await?;
         return Ok(());
     };
@@ -365,8 +354,7 @@ mod tests {
     fn a_button_offers_the_state_it_would_set() {
         let panel = AiPanel::from_value(&panel_value()).expect("panel parses");
         let rows = panel.keyboard().expect("keyboard");
-        // The first pass is on, so its button turns it off; the second is off,
-        // so its button turns it on.
+        // The first pass is on, so its button offers off; the second offers on.
         assert_eq!(rows[0][0]["callback_data"], "ai:summarization:off");
         assert_eq!(rows[1][0]["callback_data"], "ai:md_cleanup:on");
         assert_eq!(rows[0][0]["text"], "✅ Summarize papers");

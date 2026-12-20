@@ -1,7 +1,5 @@
 //! Tests for the BookCoordinator staging/commit protocol, SUMMARY updates and
 //! the in-process site generator.
-//!
-//! Port of `backend/tests/test_site_coord.py`.
 
 mod common;
 
@@ -19,8 +17,6 @@ use tempfile::TempDir;
 fn summary_path(workdir: &common::Workdir) -> std::path::PathBuf {
     workdir.static_dir.join("src").join("SUMMARY.md")
 }
-
-// --- TestSummaryUpdates ------------------------------------------------------------------
 
 #[test]
 fn rewrites_managed_sections_preserving_other_content() {
@@ -104,8 +100,6 @@ fn empty_entries_clears_section_body() {
     assert!(text.contains(&format!("{WEB_START}\n\n{WEB_END}")));
 }
 
-// --- TestCoordinator ------------------------------------------------------------------------
-
 struct CoordHarness {
     _temp: TempDir,
     settings: paperflow_core::config::Settings,
@@ -187,9 +181,8 @@ fn stage_copies_tree_and_build_commits() {
 #[test]
 fn commit_replaces_stale_source_files() {
     // The generation swap replaces the live src wholesale: a file that the
-    // staged tree no longer carries is gone after the commit, exactly as the
-    // old empty-then-copy mirror did it — without ever emptying the live
-    // tree in place.
+    // staged tree no longer carries is gone after the commit, without ever
+    // emptying the live tree in place.
     let h = coord_harness();
     let settings = &h.settings;
     let stale = settings
@@ -291,8 +284,6 @@ fn cleanup_orphans_removes_stale_work_dirs() {
     let _coord = BookCoordinator::new(settings).unwrap();
     assert!(!stale.exists());
 }
-
-// --- Publication recovery -------------------------------------------------------------------
 
 /// Write a marker file into a fake generation part so tests can tell
 /// generations apart by content.
@@ -528,7 +519,7 @@ fn failed_recovery_retains_the_state_and_blocks_until_restart() {
 
 #[test]
 fn a_retracted_publication_rolls_the_files_back_not_forward() {
-    // The F18 crash shape: a commit whose compensation died mid-restore.
+    // The crash shape: a commit whose compensation died mid-restore.
     // The marker survived and the live tree holds the *new* generation,
     // while the journal records that the operation is rolling its database
     // changes back. A restart must not read the marker as "finish the
@@ -619,8 +610,6 @@ fn a_failed_commit_leaves_the_live_tree_untouched_and_no_machinery() {
         );
     }
 }
-
-// --- TestSiteGenerator ----------------------------------------------------------------------
 
 /// The in-process, zero-JS replacement for `mdbook build`.
 fn generator() -> SiteGenerator {
@@ -847,10 +836,7 @@ fn parse_summary_preamble_and_empty_sections_dropped() {
     assert_eq!(labels, vec!["B"]);
 }
 
-// --- helpers ---------------------------------------------------------------------------------
-
-/// Every `*.html` file under `root` as `(path, contents)` (Python's
-/// `book.rglob("*.html")`).
+/// Every `*.html` file under `root` as `(path, contents)`.
 fn walk_html(root: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut stack = vec![root.to_path_buf()];
     let mut pages = Vec::new();

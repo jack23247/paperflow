@@ -1,16 +1,9 @@
 //! Uploaded bytes held briefly so a rejected duplicate can be overwritten.
-//!
 //! A duplicate upload is answered with 409 and a themed page offering to
-//! replace the item that is already stored. That page cannot re-send the
-//! upload: a browser will not repopulate a `<input type="file">`, so the bytes
-//! have to still be here when the button is pressed. They are kept in memory,
-//! keyed by the digest of the upload, for [`TTL`] and under a total size cap,
-//! and only ever handed back once (`take` removes the entry).
-//!
-//! This is deliberately not retention of originals. Nothing is written to
-//! disk, an entry disappears as soon as it is used or expires, and the cap
-//! bounds the total at roughly one upload so a run of rejected duplicates
-//! cannot grow the backend's memory without limit.
+//! replace the item; that page cannot re-send the upload (a browser will not
+//! repopulate a `<input type="file">`), so the bytes are kept in memory, keyed
+//! by the digest of the upload, for [`TTL`] and under a total size cap, and
+//! only ever handed back once. Nothing is written to disk.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -45,7 +38,6 @@ struct Entry {
 }
 
 /// A bounded, short-lived cache of rejected uploads.
-///
 /// Every method takes the lock only for the duration of a map operation; the
 /// bytes are moved out rather than borrowed, so no caller can hold a reference
 /// into the stash across a pipeline call.
@@ -65,14 +57,8 @@ impl UploadStash {
     }
 
     /// Remember an upload, evicting expired and then oldest entries to stay
-    /// under the cap.
-    ///
-    /// `slug`/`record_id` identify the stored item the upload collided
-    /// with: the confirmation must only replace that exact row, never a
-    /// later item that reused its slug.
-    ///
-    /// `false` when the upload alone is larger than the whole cap, in which
-    /// case nothing is stored and the caller should not offer a replacement.
+    /// under the cap. Returns `false` when the upload alone is larger than
+    /// the whole cap, in which case nothing is stored.
     pub fn put(
         &self,
         key: &str,
@@ -100,11 +86,8 @@ impl UploadStash {
         true
     }
 
-    /// Hand back the bytes stashed under `key`, removing the entry.
-    ///
-    /// Single use on purpose: a replacement that is retried after a failure
-    /// must not silently reuse stale bytes, and an entry that lingers would
-    /// keep the upload alive past its TTL.
+    /// Hand back the bytes stashed under `key`, removing the entry. Single
+    /// use: a retried replacement must not reuse stale bytes.
     pub fn take(&self, key: &str) -> Option<StashedUpload> {
         let mut inner = self.lock();
         Self::sweep(&mut inner);
@@ -141,7 +124,6 @@ impl UploadStash {
     }
 
     /// Evict the entries closest to expiring until the total fits the cap.
-    ///
     /// Every entry is stamped with the same TTL, so the earliest expiry is
     /// also the oldest upload.
     fn make_room(&self, inner: &mut HashMap<String, Entry>) {

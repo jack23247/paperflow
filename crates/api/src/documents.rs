@@ -1,21 +1,17 @@
-//! Document ingestion policy: which extensions
-//! count as documents, how a document title is derived, and the shape of
-//! the Markdown page written into the book.
-//!
-//! The extension allowlist is the pipeline's single source of truth: the
-//! converter sidecar keeps its own identical list (`converter/app.py`) as a
-//! defense-in-depth boundary, but routing decisions (native vs. sidecar)
-//! live here. PDFs are *not* documents — they belong to the paper pipeline
-//! (Pipeline A) — and `.md`/`.txt` skip conversion entirely (stored as-is).
+//! Document ingestion policy: which extensions count as documents, how a
+//! document title is derived, and the shape of the Markdown page written
+//! into the book. The extension allowlist here is the single source of
+//! truth for routing; PDFs are *not* documents (they belong to the paper
+//! pipeline) and `.md`/`.txt` skip conversion entirely (stored as-is).
 
 use paperflow_core::models::DocumentRecord;
 
-/// Extensions the document pipeline accepts (Pipeline C).
+/// Extensions the document pipeline accepts.
 pub const DOCUMENT_EXTENSIONS: [&str; 6] = ["docx", "pptx", "xlsx", "epub", "md", "txt"];
 
-/// Extensions stored as-is: Markdown and plain text need no conversion.
-/// Everything else in
-/// [`DOCUMENT_EXTENSIONS`] goes through the converter sidecar.
+/// Extensions stored as-is: Markdown and plain text need no conversion;
+/// everything else in [`DOCUMENT_EXTENSIONS`] goes through the converter
+/// sidecar.
 pub fn is_native(ext: &str) -> bool {
     ext == "md" || ext == "txt"
 }
@@ -25,9 +21,8 @@ pub fn is_document_extension(ext: &str) -> bool {
 }
 
 /// The lowercased extension of `filename` without the dot (`"a/b.Notes.MD"`
-/// -> `"md"`), or `None` when the file name carries no extension. Only the
-/// extension is interpreted — the name is never a path (the bytes are the
-/// content; multipart uploads from browsers carry bare file names anyway).
+/// -> `"md"`), or `None` when there is no extension. Only the extension is
+/// interpreted — the name is never a path.
 pub fn extension_of(filename: &str) -> Option<String> {
     let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
     let ext = name.rsplit_once('.')?.1;
@@ -58,18 +53,13 @@ pub fn document_title(conversion_title: &str, filename: &str) -> String {
     file_stem(filename)
 }
 
-/// Render the document Markdown page (heading, metadata table, body).
-///
-/// Mirrors [`crate::web_fetch::build_web_markdown`]: the title is the first
-/// line (so [`crate::orchestrator::rewrite_md_heading`] can rewrite it on
-/// rename) and the metadata is a pipe table. Unlike the paper/web builders
-/// the body is stored exactly as ingested — `.md`/`.txt` are stored as-is
-/// (Pipeline C), and the converter output is taken verbatim; only the
-/// trailing whitespace is normalized so the file ends in exactly one
-/// newline.
+/// Render the document Markdown page (heading, metadata table, body). Like
+/// [`crate::web_fetch::build_web_markdown`], the title is the first line (so
+/// `rewrite_md_heading` can rewrite it on rename).
+/// The body is stored exactly as ingested, with only trailing whitespace
+/// normalized to a single final newline.
 pub fn build_document_markdown(document: &DocumentRecord, body_markdown: &str) -> String {
-    // Escape the angle brackets like the web builder does (titles and
-    // formats are operator/user-supplied text).
+    // Titles and formats are operator/user-supplied text.
     let safe_title = document.title.replace('<', "&lt;").replace('>', "&gt;");
     let safe_format = document.format.replace('<', "&lt;").replace('>', "&gt;");
     let mut lines = vec![format!("# {safe_title}"), String::new()];

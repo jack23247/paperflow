@@ -1,8 +1,6 @@
 //! Tests for web-article fetching and HTML-to-Markdown conversion (no
-//! network).
-//!
-//! Port of `backend/tests/test_web_fetch.py`. HTTP is faked with a stub
-//! transport; conversion is driven by inline HTML.
+//! network): HTTP is faked with a stub transport; conversion is driven by
+//! inline HTML.
 
 use std::sync::{Arc, Mutex};
 
@@ -30,8 +28,6 @@ const ARTICLE_HTML: &str = r#"<html>
 </body>
 </html>
 "#;
-
-// --- TestHtmlToMarkdown --------------------------------------------------------------------------
 
 #[test]
 fn article_region_selected_and_noise_dropped() {
@@ -73,10 +69,8 @@ fn no_readable_text_yields_empty_body() {
     assert_eq!(body, "");
 }
 
-// --- TestFetchArticle (stub transport replaces Python's injected client) --------------------------
-
-/// The Python `_FakeClient`: records the requested URLs and replays one
-/// canned `(body, final_url)` response.
+/// A stub transport: records the requested URLs and replays one canned
+/// `(body, final_url)` response.
 struct StubTransport {
     body: String,
     final_url: String,
@@ -104,7 +98,7 @@ impl PageTransport for StubTransport {
     }
 }
 
-/// The Python `_BoomClient`: every GET raises.
+/// A stub transport whose every GET fails.
 struct BoomTransport;
 
 impl PageTransport for BoomTransport {
@@ -173,8 +167,6 @@ fn http_error_is_isolated() {
     assert!(article.is_none());
     assert!(error.contains("502 Bad Gateway"), "{error}");
 }
-
-// --- TestBuildWebMarkdown ---------------------------------------------------------------------------
 
 #[test]
 fn renders_heading_source_table_and_body() {

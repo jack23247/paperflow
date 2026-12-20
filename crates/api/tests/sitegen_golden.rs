@@ -1,16 +1,8 @@
-//! Golden diff of the Rust site generator against the Python pipeline output.
-//!
-//! The fixtures in `tests/data/sitegen_golden/` are the byte-exact pages the
-//! Python site generator (markdown-it commonmark+table, `html.escape`)
+//! Golden diff of the Rust site generator against byte-exact fixture pages.
+//! The fixtures in `tests/data/sitegen_golden/` are the pages the generator
 //! produced from the repo's seed `reader/static` tree with
-//! `SITE_TITLE=Paperflow`. The Rust generator must reproduce them byte for
-//! byte.
-//!
-//! The Python pipeline no longer exists. Where the Rust output intentionally
-//! deviates (e.g. `manage.html` gained the document upload form, or its form
-//! actions became same-origin relative), the fixtures were regenerated from
-//! the Rust generator and the deviation is recorded in the commit that
-//! introduced it — never silently.
+//! `SITE_TITLE=Paperflow`; the Rust generator must reproduce them byte for
+//! byte. Regenerate the fixtures deliberately whenever output changes.
 
 use std::fs;
 use std::path::Path;
@@ -25,7 +17,7 @@ fn fixture(name: &str) -> String {
 }
 
 #[test]
-fn seed_tree_matches_python_golden() {
+fn seed_tree_matches_golden() {
     let temp = tempfile::tempdir().unwrap();
     let static_dir = temp.path().join("static");
     copy_tree(
@@ -45,7 +37,7 @@ fn seed_tree_matches_python_golden() {
         assert_eq!(
             generated,
             fixture(name),
-            "book/{name} differs from the Python golden"
+            "book/{name} differs from the golden fixture"
         );
     }
 
@@ -63,7 +55,7 @@ fn seed_tree_matches_python_golden() {
 /// The seed tree with one paper and one web article added: exercises the
 /// manage page's article sections and nested page paths (`../` rel prefixes).
 #[test]
-fn articles_tree_matches_python_golden() {
+fn articles_tree_matches_golden() {
     let temp = tempfile::tempdir().unwrap();
     let static_dir = temp.path().join("static");
     copy_tree(
@@ -112,7 +104,7 @@ fn articles_tree_matches_python_golden() {
             fs::read_to_string(golden.join(name)).unwrap_or_else(|e| panic!("golden {name}: {e}"));
         assert_eq!(
             generated, expected,
-            "book/{name} differs from the Python golden"
+            "book/{name} differs from the golden fixture"
         );
     }
 }

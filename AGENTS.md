@@ -19,6 +19,15 @@
 - Keep site generation independent of the bot and management page.
 - Preserve API contracts. Document significant architectural changes in `README.md`.
 
+## Comments and documentation
+
+- Comment only when necessary. Never restate obvious code.
+- Prefer one-line comments. Avoid multi-paragraph explanations.
+- Keep module and function summaries brief and easy to scan.
+- Clarify non-obvious behavior, assumptions, units, and data values.
+- Exclude development history, design debates, and provenance from comments and documentation.
+- You can assume the developers have ADHD.
+
 ## Rust and dependencies
 
 - Preserve the existing Rust edition, toolchain and workspace conventions.

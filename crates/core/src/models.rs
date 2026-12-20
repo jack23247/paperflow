@@ -1,4 +1,4 @@
-//! Typed domain records shared across the modules (port of `backend/models.py`).
+//! Typed domain records shared across the modules.
 
 use serde::Serialize;
 
@@ -24,8 +24,8 @@ impl DigestKind {
 }
 
 /// An optional LLM pass over ingested content, switchable at runtime from the
-/// management page. The key is what the `ai_settings` table stores and what the
-/// management form posts, so the two agree by construction.
+/// management page. The key is what the `ai_settings` table stores and what
+/// the management form posts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiPass {
     /// Pipeline A: prepend a generated summary to a paper's page.
@@ -89,9 +89,7 @@ impl AiPass {
         }
     }
 
-    /// Whether the pass calls the model. Only these make publishing slow; the
-    /// management page's warning names them alone, so a switch that merely
-    /// changes what is published is not blamed for a delay it cannot cause.
+    /// Whether the pass calls the model; only these make publishing slow.
     pub fn calls_model(self) -> bool {
         !matches!(self, Self::CleanupSummary)
     }
@@ -106,10 +104,8 @@ impl AiPass {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaperRecord {
     /// The row's immutable identity: an `AUTOINCREMENT` id that is never
-    /// reused, so `(id)` names exactly one paper for as long as it exists —
-    /// a slug is reused as soon as its row is gone, and `created_at` only
-    /// distinguishes rows to the second. Records built before insertion
-    /// carry 0 until the id is stamped back from the insert.
+    /// reused (a slug is reused as soon as its row is gone). Records built
+    /// before insertion carry 0 until the id is stamped back from the insert.
     pub id: i64,
     pub slug: String,
     pub title: String,
@@ -136,10 +132,6 @@ pub struct BuildRecord {
 
 /// An ingestion handed to the background worker instead of running inside the
 /// request that started it.
-///
-/// A paper with the AI passes on takes minutes, which is far too long for a
-/// browser to wait on one response. The form answers immediately and the
-/// browser watches the outcome from a page it may leave and come back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IngestJob {
     pub id: i64,

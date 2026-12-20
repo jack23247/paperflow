@@ -1,25 +1,7 @@
 //! Paperflow Telegram bot — long-polls the Bot API and ingests content.
-//!
-//! Port of `bot/main.py` + `bot/config.py`. Flow:
-//!
-//! * Long-polls `getUpdates` (no public inbound URL is required).
-//! * Article URLs are POSTed to the Paperflow backend's `POST /api/web`
-//!   endpoint.
-//! * PDF documents (20 MB or smaller — the Telegram Bot API download limit)
-//!   are fetched via `getFile` and uploaded to `POST /api/papers/upload`.
-//! * Office/markdown/text documents (`.docx`, `.pptx`, `.xlsx`, `.epub`,
-//!   `.md`, `.txt`) are uploaded to `POST /api/documents/upload` (Pipeline
-//!   C); the same size limit applies. Anything else is refused.
-//! * Each ingestion is acknowledged first, then the bot replies with the
-//!   outcome, including the reader link.
-//! * `/ai` opens the AI panel: a message with one inline-keyboard button per
-//!   LLM pass, posted to `POST /api/system/ai` and redrawn in place. Buttons
-//!   appear only while the configured model is answering.
-//! * Honors an optional allowlist of user IDs and/or @usernames; an empty
-//!   allowlist allows anyone.
-//!
-//! The bot is an independent deployable: it shares no volume, database, or
-//! code with the backend — HTTP only.
+//! Forwards article URLs and document uploads to the Paperflow backend over
+//! HTTP and replies with the outcome. An independent deployable: shares no
+//! volume, database or code with the backend — HTTP only.
 
 mod ai;
 mod config;

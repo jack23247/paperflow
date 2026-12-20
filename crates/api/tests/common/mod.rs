@@ -1,6 +1,5 @@
-//! Shared test helpers: the hand-assembled minimal PDF factory (port of
-//! `backend/tests/pdf_factory.py`) and the isolated workdir/settings fixtures
-//! (port of `backend/tests/conftest.py`).
+//! Shared test helpers: the hand-assembled minimal PDF factory (with a
+//! correct xref table) and the isolated workdir/settings fixtures.
 
 // Shared fixtures: not every test binary uses every helper.
 #![allow(dead_code)]
@@ -24,11 +23,9 @@ pub const SAMPLE_LINES: [&str; 5] = [
 ];
 
 /// Assemble a one-page PDF with one Tj string per line.
-///
-/// A correct xref table is required for PDF readers to accept the document.
-/// The optional `/Info` dictionary (Title/Author) is registered in the PDF
+/// A correct xref table is required for PDF readers to accept the document;
+/// the optional `/Info` dictionary (Title/Author) is registered in the PDF
 /// *trailer*, which is where PDF readers pick document metadata from.
-///
 /// The line gap is the default 24pt (one font size), which pdfmd reads as a
 /// single flowing paragraph; use [`build_pdf_with_gap`] for front-matter
 /// layouts where each line is its own paragraph.
@@ -119,7 +116,7 @@ pub fn build_pdf_with_gap(
     out
 }
 
-/// Python's `str.encode("latin-1")` (raises on code points above U+00FF).
+/// Encodes as latin-1, failing on code points above U+00FF.
 fn latin1(value: &str) -> Vec<u8> {
     value
         .chars()
@@ -168,9 +165,8 @@ pub fn make_workdir(root: &Path) -> Workdir {
     Workdir { data, static_dir }
 }
 
-/// The conftest `settings` fixture: operator-style settings pointed at the
-/// workdir, with the LLM services explicitly disabled so the tests never
-/// reach a model (the Python conftest relies on the ambient environment).
+/// Operator-style settings pointed at the workdir, with the LLM services
+/// explicitly disabled so the tests never reach a model.
 pub fn test_settings(workdir: &Workdir) -> Settings {
     let mut settings = Settings::from_env().expect("settings from env");
     settings.data_dir = workdir.data.clone();
@@ -185,9 +181,7 @@ pub fn test_settings(workdir: &Workdir) -> Settings {
     settings
 }
 
-// --- LLM test doubles (the Python suites' injected `_FakeClient`) ----------------
-
-/// One recorded LLM call (the `_FakeClient.calls` entry: url, json, headers).
+/// One recorded LLM call: url, json, headers.
 #[derive(Clone)]
 pub struct RecordedCall {
     pub url: String,
@@ -197,7 +191,7 @@ pub struct RecordedCall {
 
 /// Fake chat-completions transport: records every call and returns canned
 /// results in order. An `Err` entry models a transport/HTTP-status/JSON
-/// failure (Python's `_FakeResponse` raising on `raise_for_status`/`json`).
+/// failure.
 pub struct FakeLlmTransport {
     responses: std::sync::Mutex<Vec<Result<serde_json::Value, String>>>,
     calls: std::sync::Mutex<Vec<RecordedCall>>,
@@ -236,7 +230,7 @@ impl paperflow_api::llm::ChatTransport for FakeLlmTransport {
     }
 }
 
-/// A successful chat-completions reply (Python's `_ok_response`).
+/// A successful chat-completions reply.
 pub fn ok_reply(content: &str) -> Result<serde_json::Value, String> {
     ok_reply_finish(content, "stop")
 }
@@ -248,8 +242,7 @@ pub fn ok_reply_finish(content: &str, finish_reason: &str) -> Result<serde_json:
     }))
 }
 
-/// The Python `_llm_settings` helper: settings pointed at a fake endpoint
-/// with a known model name.
+/// Settings pointed at a fake endpoint with a known model name.
 pub fn llm_settings(base_url: &str, api_key: &str) -> Settings {
     let mut settings = Settings::from_env().expect("settings from env");
     settings.openai_base_url = base_url.to_string();
@@ -257,8 +250,6 @@ pub fn llm_settings(base_url: &str, api_key: &str) -> Settings {
     settings.openai_model = "test-model".to_string();
     settings
 }
-
-// --- Converter test double ----------------------------------------------------------
 
 /// One recorded converter call.
 #[derive(Clone)]

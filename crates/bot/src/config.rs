@@ -1,8 +1,5 @@
-//! Bot configuration loaded from environment variables.
-//!
-//! Port of `bot/config.py`: a plain-`std::env` pattern (the bot image needs
-//! no config library). All values are optional: an empty
-//! `TELEGRAM_BOT_TOKEN` simply disables the bot.
+//! Bot configuration loaded from environment variables. All values are
+//! optional: an empty `TELEGRAM_BOT_TOKEN` simply disables the bot.
 
 use std::collections::HashSet;
 
@@ -18,8 +15,7 @@ pub struct BotSettings {
     /// Optional allowlist of Telegram user IDs; empty => everyone is allowed.
     pub allowed_user_ids: HashSet<i64>,
     /// Optional allowlist of Telegram usernames (lower-cased, `@` stripped);
-    /// checked alongside `allowed_user_ids`. Usernames can be changed by the
-    /// user, so IDs remain the stable, preferred key.
+    /// checked alongside `allowed_user_ids`.
     pub allowed_usernames: HashSet<String>,
     /// Base URL of the Paperflow backend, as reachable from the bot process.
     pub paperflow_api_url: String,
@@ -66,7 +62,6 @@ pub fn parse_allowed_user_ids(raw: &str) -> HashSet<i64> {
 }
 
 /// Parse the `@username` entries of the allowlist.
-///
 /// Non-numeric entries are treated as usernames: the leading `@` is optional
 /// and matching is case-insensitive, so entries are stored lower-cased.
 /// Numeric tokens are user IDs and ignored here.
@@ -77,9 +72,7 @@ pub fn parse_allowed_usernames(raw: &str) -> HashSet<String> {
         if part.is_empty() {
             continue;
         }
-        // Numeric => user ID, handled by parse_allowed_user_ids. Python's
-        // `str.lstrip("-").isdigit()` accepts any Unicode decimal digit;
-        // `is_numeric` is the closest Rust equivalent.
+        // Numeric => user ID, handled by parse_allowed_user_ids.
         let unsigned = part.trim_start_matches('-');
         if !unsigned.is_empty() && unsigned.chars().all(|c| c.is_numeric()) {
             continue;
@@ -136,8 +129,7 @@ mod tests {
     ];
 
     /// Load settings with a clean, controlled environment: every pinned bot
-    /// variable starts deleted (so unset means "use the default", like the
-    /// Python `monkeypatch.delenv` baseline), then `values` are applied.
+    /// variable starts deleted, then `values` are applied.
     fn with_vars(values: &[(&str, &str)]) -> BotSettings {
         for key in PINNED {
             // SAFETY: the env lock serializes all env-touching tests.

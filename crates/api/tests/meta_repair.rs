@@ -1,13 +1,7 @@
-//! Tests for the optional LLM metadata repairer (no network, injected fake
-//! transport).
-//!
-//! Port of `backend/tests/test_meta_repair.py`. Two deliberate adaptations:
-//! the Python repairer opened the PDF itself, so its tests fed it PDF bytes;
-//! the Rust repairer receives the already-extracted first page and raw info
-//! dictionary (the orchestrator extracts once), so the tests extract from the
-//! fixture PDF exactly like the pipeline does. Python's corrupt-PDF case
-//! therefore has no Rust equivalent here — a corrupt PDF fails upstream
-//! (covered by the orchestrator suite) and surfaces as empty first-page text.
+//! Tests for the optional LLM metadata repairer (no network: the
+//! `ChatTransport` seam of `LlmClient` carries a fake). The repairer receives
+//! the already-extracted first page and raw info dictionary, so the tests
+//! extract from the fixture PDF exactly like the pipeline does.
 
 mod common;
 
@@ -22,7 +16,7 @@ use paperflow_core::models::PaperMetadata;
 use serde_json::json;
 
 /// A first page carrying a title, author line, venue and year — exactly what
-/// a repair should be able to recover from the text (Python's `PDF` constant).
+/// a repair should be able to recover from the text.
 fn repair_pdf() -> (String, BTreeMap<String, String>) {
     let bytes = build_pdf(
         &[
@@ -59,8 +53,6 @@ fn repairer(
     let transport: Arc<dyn ChatTransport> = fake;
     MetadataRepairer::with_client(LlmClient::with_transport(settings, transport))
 }
-
-// --- TestWeakFields --------------------------------------------------------------------------------
 
 #[test]
 fn complete_metadata_has_no_weak_fields() {
@@ -108,13 +100,10 @@ fn each_missing_field_is_reported() {
     );
 }
 
-// --- TestEndpointNormalization ------------------------------------------------------------------------
-
 #[test]
 fn bare_host_gets_v1_root() {
-    // The Python suite asserted `repairer._endpoint()` directly; the fake
-    // transport records the URL the repairer actually posts to, which is the
-    // same value the endpoint feeds into.
+    // Asserted through the fake transport, which records the URL the repairer
+    // actually posts to.
     for (base_url, expected) in [
         ("http://llm.local", "http://llm.local/v1/chat/completions"),
         ("http://llm.local/", "http://llm.local/v1/chat/completions"),
@@ -137,8 +126,6 @@ fn bare_host_gets_v1_root() {
         assert_eq!(transport.calls()[0].url, expected, "base_url={base_url}");
     }
 }
-
-// --- TestRepair ------------------------------------------------------------------------------------------
 
 #[test]
 fn unconfigured_returns_none_without_calling() {
@@ -165,8 +152,7 @@ fn no_weak_fields_returns_none_without_calling() {
 
 #[test]
 fn empty_first_page_returns_none_without_calling() {
-    // Python fed a content-less PDF here (and a corrupt PDF, which the Rust
-    // repairer never sees: extraction fails upstream in the pipeline).
+    // A corrupt PDF never reaches the repairer: extraction fails upstream.
     let transport = FakeLlmTransport::new(vec![]);
     let settings = llm_settings("http://llm.local/v1", "");
     assert!(repairer(&transport, &settings)
@@ -408,13 +394,8 @@ fn truncated_reply_returns_none() {
         .is_none());
 }
 
-// --- TestMakeRepairer ------------------------------------------------------------------------------------
-
 #[test]
 fn builds_a_configured_repairer() {
-    // Python's `make_repairer(settings)` factory; the Rust constructor plays
-    // that role. (Python's `test_close_does_not_close_injected_client` has no
-    // Rust counterpart: the blocking client holds no closable resource.)
     let settings = llm_settings("http://llm.local/v1", "");
     assert!(MetadataRepairer::new(&settings).is_configured());
 }

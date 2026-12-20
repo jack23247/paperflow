@@ -13,8 +13,7 @@ fn multi_dash_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"-{2,}").unwrap())
 }
 
-/// Truncate to at most `n` **characters** (Python's `s[:n]` slices by code
-/// point, not bytes).
+/// Truncate to at most `n` characters (by code point, not bytes).
 pub fn head(value: &str, n: usize) -> &str {
     match value.char_indices().nth(n) {
         Some((idx, _)) => &value[..idx],
@@ -23,8 +22,6 @@ pub fn head(value: &str, n: usize) -> &str {
 }
 
 /// URL-safe slug for a title (`"paper"` for empty slugs).
-///
-/// Port of `backend.pdf_extract.slugify`.
 pub fn slugify(title: &str) -> String {
     let lowered = title.to_lowercase();
     let mut slug = slug_re().replace_all(&lowered, "-").to_string();
@@ -38,28 +35,24 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
-/// Ligatures and the typographic punctuation that has a plain equivalent.
-///
-/// Guillemets, primes and mathematical symbols are absent on purpose: they are
-/// chosen by the author rather than left behind by a word processor, and there
-/// is no ASCII character that means the same thing.
+/// Ligatures and typographic punctuation that have a plain ASCII equivalent.
 fn folded(ch: char) -> Option<&'static str> {
     Some(match ch {
-        // Ligatures, including the two with no single-letter equivalent.
+        // Ligatures.
         '\u{fb00}' => "ff",
         '\u{fb01}' => "fi",
         '\u{fb02}' => "fl",
         '\u{fb03}' => "ffi",
         '\u{fb04}' => "ffl",
         '\u{fb05}' | '\u{fb06}' => "st",
-        // Quotes and apostrophes, in every form a word processor reaches for.
+        // Quotes and apostrophes.
         '\u{2018}' | '\u{2019}' | '\u{201b}' | '\u{201a}' => "'",
         '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => "\"",
         // Hyphens, dashes and the minus sign.
         '\u{2010}'..='\u{2015}' | '\u{2212}' => "-",
         '\u{2026}' => "...",
-        // Space widths that are not a plain space: a no-break space survives
-        // extraction as itself and defeats justified text.
+        // Space widths that are not a plain space, including the no-break
+        // space.
         '\u{00a0}'
         | '\u{1680}'
         | '\u{2000}'..='\u{200a}'
@@ -70,8 +63,8 @@ fn folded(ch: char) -> Option<&'static str> {
     })
 }
 
-/// Characters that carry no visible glyph, or that a bidi control would let an
-/// upload reorder the page with.
+/// Characters with no visible glyph, or that a bidi control could use to
+/// reorder the page.
 fn invisible(ch: char) -> bool {
     // The newline and the tab are what Markdown is written in.
     if ch == '\n' || ch == '\t' {
@@ -86,9 +79,9 @@ fn invisible(ch: char) -> bool {
         | '\u{180e}' | '\u{034f}'
         // Interlinear annotations, non-characters and the replacement char.
         | '\u{fff9}'..='\u{fffb}' | '\u{fffe}' | '\u{ffff}' | '\u{fffd}'
-        // Private use, where an embedded font parks glyphs it invented.
+        // Private use.
         | '\u{e000}'..='\u{f8ff}'
-        // Tag characters, used to hide text from spell checkers and search.
+        // Tag characters.
         | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
         // Supplementary private use.
         | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}'
@@ -96,16 +89,9 @@ fn invisible(ch: char) -> bool {
 }
 
 /// Markdown with invisible characters removed and typographic punctuation
-/// folded to ASCII.
-///
-/// Every generated document goes through this on the way out, so the character
-/// set of a page never depends on which ingestion produced it. Markdown
-/// structure survives: the newline, the tab and the pipe that separate tables
+/// folded to ASCII. Markdown structure (newlines, tabs, table pipes)
+/// survives; accented letters, non-Latin scripts and mathematical symbols
 /// are left alone.
-///
-/// Deliberately kept: accented letters, non-Latin scripts and mathematical
-/// symbols. Those are content, and folding them would rewrite the paper rather
-/// than clean it up — a paper in Greek stays in Greek.
 pub fn strip_unicode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -113,8 +99,8 @@ pub fn strip_unicode(input: &str) -> String {
             out.push_str(replacement);
             continue;
         }
-        // The separators a word processor uses for a line break become a
-        // newline: dropping them would run two lines together.
+        // Line separators become newlines: dropping them would run two lines
+        // together.
         if ch == '\u{2028}' || ch == '\u{2029}' {
             out.push('\n');
             continue;
@@ -195,7 +181,6 @@ mod tests {
 
     #[test]
     fn the_characters_markdown_is_written_in_survive() {
-        // Dropping these would flatten every document.
         let table = "# Head\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         assert_eq!(strip_unicode(table), table);
         assert_eq!(strip_unicode("a\tb"), "a\tb");
@@ -208,7 +193,6 @@ mod tests {
 
     #[test]
     fn content_that_is_meant_to_be_there_is_left_alone() {
-        // Accents, non-Latin scripts and mathematics are content, not litter.
         assert_eq!(strip_unicode("café naïve"), "café naïve");
         assert_eq!(strip_unicode("日本語の論文"), "日本語の論文");
         assert_eq!(strip_unicode("α β γ"), "α β γ");

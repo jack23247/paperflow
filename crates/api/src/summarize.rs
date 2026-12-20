@@ -1,10 +1,6 @@
 //! Optional LLM summarization via an OpenAI-compatible chat-completions
-//! endpoint (port of `backend/summarize.py`).
-//!
-//! The endpoint (base URL, API key, model name) is operator-configured
-//! through environment variables. Any failure (network, HTTP, JSON, empty
-//! reply) is logged and reported as `None` so a paper still publishes
-//! without a summary.
+//! endpoint. Any failure (network, HTTP, JSON, empty reply) is logged and
+//! reported as `None` so a paper still publishes without a summary.
 
 use std::time::Duration;
 
@@ -32,8 +28,7 @@ impl Summarizer {
         }
     }
 
-    /// Test seam: build over an injected client (the Python constructor took
-    /// the HTTP client as an argument, which the tests replaced).
+    /// Test seam: build over an injected client.
     pub fn with_client(client: LlmClient) -> Self {
         Self { client }
     }
@@ -49,9 +44,9 @@ impl Summarizer {
         }
         let payload = serde_json::json!({
             "model": self.client.model(),
-            // The endpoint serves a reasoning model. Without this the model
-            // spends its whole budget on hidden reasoning and returns an empty
-            // (truncated) reply; with it, it writes the summary directly.
+            // The endpoint serves a reasoning model: without this it spends
+            // its whole budget on hidden reasoning and returns an empty
+            // (truncated) reply.
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
